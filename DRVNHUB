@@ -1,0 +1,2473 @@
+local env = (getgenv and getgenv()) or _G
+if env.__HubUI_Unload then pcall(env.__HubUI_Unload) end
+
+local UIS        = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+local Players    = game:GetService("Players")
+local CAS        = game:GetService("ContextActionService")
+local LP         = Players.LocalPlayer
+
+local TITLE      = "DRVN Hub"
+local TABS       = { "AIMBOT", "VISUALS", "MISC" }
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+
+local OPAQUE, INVISIBLE = 1, 0
+
+local C = {
+	win         = Color3.fromRGB(17, 17, 20),
+	header      = Color3.fromRGB(25, 25, 30),
+	line        = Color3.fromRGB(42, 42, 48),
+	secBorder   = Color3.fromRGB(40, 40, 46),
+	elem        = Color3.fromRGB(28, 28, 33),
+	elemHover   = Color3.fromRGB(38, 38, 45),
+	elemDark    = Color3.fromRGB(22, 22, 26),
+	border      = Color3.fromRGB(48, 48, 55),
+	borderHover = Color3.fromRGB(92, 92, 104),
+	accent      = Color3.fromRGB(200, 52, 74),
+	accentHi    = Color3.fromRGB(228, 74, 96),
+	text        = Color3.fromRGB(225, 225, 230),
+	hi          = Color3.fromRGB(255, 255, 255),
+	dim         = Color3.fromRGB(135, 135, 146),
+}
+
+local PW, HH = 250, 26 -- panel width / header height (design units)
+
+-- UI SCALE: 1.2 = slightly bigger, 1.4 = default here, 1.6 = big, 2 = huge
+local SCALE = 1.4
+local S = SCALE
+do
+	local cam = Workspace.CurrentCamera
+	if cam then S = math.min(SCALE, (cam.ViewportSize.Y - 30) / 640) end
+end
+
+local function clamp(x, a, b) return math.max(a, math.min(b, x)) end
+local function damp(cur, target, speed, dt)
+	return cur + (target - cur) * (1 - math.exp(-speed * dt))
+end
+local function tr(a) return INVISIBLE + (OPAQUE - INVISIBLE) * a end
+
+local prims, elements, conns = {}, {}, {}
+local Shift, Vis = {}, {} -- per-row vertical shift / visibility (expandable option rows)
+local live = false
+local closing = false
+local unloadRequested = false
+local RawDT = 1 / 60
+local tabAlpha = {}
+for i = 1, #TABS do tabAlpha[i] = 0 end
+
+local M = { pos = Vector2.new(0, 0), down = false, pressed = false, pressedRaw = false, modal = nil, listener = nil }
+
+local vs = (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize) or Vector2.new(1920, 1080)
+local Win = { open = false, alpha = 0 } -- the whole GUI (all tabs) open/closed
+
+-- draggable tabs (panels)
+local Panels, Order, rankOf, panelPrims = {}, {}, {}, {}
+for i = 1, #TABS do
+	Order[i] = i
+	rankOf[i] = i - 1
+	panelPrims[i] = {}
+end
+local curTab = 1
+
+local function topPanelAt(m)
+	for k = #Order, 1, -1 do
+		local P = Panels[Order[k]]
+		if P then
+			local hpx = (HH + (P.h - HH) * P.t) * S
+			if m.X >= P.x and m.X <= P.x + PW * S and m.Y >= P.y and m.Y <= P.y + hpx then
+				return Order[k]
+			end
+		end
+	end
+	return nil
+end
+
+-- rectangle in the CURRENT tab's design units; blocked if another tab is on top of it
+local function inRect(rx, ry, w, h, float)
+	local P = Panels[curTab]
+	if not P then return false end
+	local m = M.pos
+	local hit = m.X >= P.x + rx * S and m.X <= P.x + (rx + w) * S
+		and m.Y >= P.y + ry * S and m.Y <= P.y + (ry + h) * S
+	if hit and not float and topPanelAt(m) ~= curTab then return false end
+	return hit
+end
+
+local function usable(ti, who, row)
+	return live and tabAlpha[ti] > 0.6 and (M.modal == nil or M.modal == who)
+		and (row == nil or (Vis[row] or 1) > 0.6)
+end
+
+local function baseZ(p)
+	if p.zbase then return p.zbase + p.z0 end
+	if p.group then return 320 + p.z0 end
+	local pi = p.tab or p.panel
+	if pi then return 20 + (rankOf[pi] or 0) * 70 + p.z0 end
+	return p.z0
+end
+
+local function newPrim(kind, o)
+	local d = Drawing.new(kind)
+	local p = {
+		d = d, kind = kind,
+		x = o.x or 0, y = o.y or 0, w = o.w or 0, h = o.h or 0,
+		x2 = o.x2 or 0, y2 = o.y2 or 0,
+		color = o.color or C.hi, a = o.a or 1, tab = o.tab, panel = o.panel,
+		text = o.text or "", size = o.size or 13,
+		center = o.center, right = o.right, group = o.group, row = o.row,
+		abs = o.abs, screen = o.screen, zbase = o.zbase, z0 = o.z or 1,
+	}
+	for ck, cv in pairs(C) do
+		if cv == p.color then
+			p.ck = ck
+			break
+		end
+	end
+	if kind == "Square" then
+		d.Filled = o.filled ~= false
+		d.Thickness = o.th or 1
+	elseif kind == "Line" then
+		d.Thickness = o.th or 1
+	elseif kind == "Text" then
+		d.Size = p.size * (p.abs and 1 or S)
+		d.Text = p.text
+		d.Outline = false
+		d.Center = p.center and true or false
+		pcall(function() d.Font = Drawing.Fonts.UI end)
+	end
+	pcall(function() d.ZIndex = baseZ(p) end)
+	d.Visible = false
+	prims[#prims + 1] = p
+	local pi = p.tab or p.panel
+	if pi and not p.group and panelPrims[pi] then
+		local list = panelPrims[pi]
+		list[#list + 1] = p
+	end
+	return p
+end
+
+local function textWidth(p)
+	local k = p.abs and 1 or S
+	local ok, w = pcall(function() return p.d.TextBounds.X end)
+	if ok and type(w) == "number" and w > 1 then return w / k end
+	return #p.text * p.size * 0.55
+end
+
+local function render(p)
+	local d = p.d
+	local g = p.group
+	local k0 = p.abs and 1 or S
+	local ox, oy, a = 0, 0, 1
+	local rs, va = 0, 1
+	if g then
+		ox, oy = g.x, g.y
+		a = p.a * g.alpha
+	elseif p.screen then
+		a = p.a
+	else
+		local pi = p.tab or p.panel
+		local P = pi and Panels[pi]
+		if P then ox, oy = P.x, P.y end
+		if p.row then
+			rs = Shift[p.row] or 0
+			va = Vis[p.row] or 1
+		end
+		local ba = 1
+		if p.tab and P then ba = P.t end
+		a = p.a * Win.alpha * ba * va
+	end
+	if a < 0.01 then
+		if p.shown then
+			d.Visible = false
+			p.shown = false
+		end
+		return
+	end
+	if not p.shown then
+		d.Visible = true
+		p.shown = true
+	end
+	d.Transparency = tr(a)
+	local k = p.kind
+	if k ~= "Image" then d.Color = p.color end
+	if k == "Square" or k == "Image" then
+		d.Position = Vector2.new(math.floor(ox + p.x * k0), math.floor(oy + (p.y + rs) * k0))
+		d.Size = Vector2.new(math.max(math.floor(p.w * k0 + 0.5), 0), math.max(math.floor(p.h * k0 + 0.5), 0))
+	elseif k == "Line" then
+		d.From = Vector2.new(ox + p.x * k0, oy + (p.y + rs) * k0)
+		d.To = Vector2.new(ox + p.x2 * k0, oy + (p.y2 + rs) * k0)
+	else
+		if d.Text ~= p.text then d.Text = p.text end
+		local px = ox + p.x * k0
+		if p.right then px = px - textWidth(p) * k0 end
+		d.Position = Vector2.new(math.floor(px), math.floor(oy + (p.y + rs) * k0))
+	end
+end
+
+-- ===================== PANELS (draggable tabs) =====================
+local function applyPanelZ(i)
+	for _, p in ipairs(panelPrims[i]) do
+		pcall(function() p.d.ZIndex = baseZ(p) end)
+	end
+end
+
+local function raisePanel(i)
+	if Order[#Order] == i then return end
+	for k, v in ipairs(Order) do
+		if v == i then
+			table.remove(Order, k)
+			break
+		end
+	end
+	Order[#Order + 1] = i
+	for r, pi in ipairs(Order) do rankOf[pi] = r - 1 end
+	for _, pi in ipairs(Order) do applyPanelZ(pi) end
+end
+
+local function makePanel(i, name, x, y)
+	local P = { name = name, x = x, y = y, open = false, t = 0, h = HH + 10, hov = 0 }
+	Panels[i] = P
+	P.sh1 = newPrim("Square", { x = -1, y = -1, w = PW + 2, h = HH + 2, filled = false, color = Color3.new(0, 0, 0), a = 0.35, panel = i, z = 0 })
+	P.sh2 = newPrim("Square", { x = -2, y = -2, w = PW + 4, h = HH + 4, filled = false, color = Color3.new(0, 0, 0), a = 0.18, panel = i, z = 0 })
+	P.bg = newPrim("Square", { x = 0, y = 0, w = PW, h = HH, color = C.win, panel = i, z = 1 })
+	P.hd = newPrim("Square", { x = 0, y = 0, w = PW, h = HH, color = C.header, panel = i, z = 2 })
+	P.bd = newPrim("Square", { x = 0, y = 0, w = PW, h = HH, filled = false, color = C.border, panel = i, z = 3 })
+	P.ac = newPrim("Square", { x = 0, y = 0, w = PW, h = 2, color = C.accent, panel = i, z = 4 })
+	P.ul = newPrim("Square", { x = 0, y = HH - 1, w = PW, h = 1, color = C.accent, a = 0, panel = i, z = 4 })
+	P.title = newPrim("Text", { x = 12, y = 7, text = name, size = 13, color = C.text, panel = i, z = 5 })
+	P.cl = newPrim("Line", { color = C.dim, panel = i, z = 5 })
+	P.cr = newPrim("Line", { color = C.dim, panel = i, z = 5 })
+	return P
+end
+
+do
+	local gap = 10
+	local totalW = (#TABS * PW + (#TABS - 1) * gap) * S
+	local startX = math.floor((vs.X - totalW) / 2)
+	for i, name in ipairs(TABS) do
+		makePanel(i, name, startX + (i - 1) * (PW + gap) * S, 24)
+	end
+end
+
+-- grey backdrop behind the GUI (below ESP drawings)
+local overlay = newPrim("Square", { x = 0, y = 0, w = vs.X + 4, h = vs.Y + 80, color = Color3.fromRGB(26, 26, 30),
+	a = 0, abs = true, screen = true, zbase = 0, z = 0 })
+
+-- ============================ LOADING SCREEN ============================
+local Loader = { active = true, t = 0, hold = 0, fade = 0 }
+local function ldPrim(kind, o)
+	o.abs, o.screen, o.zbase = true, true, 500
+	return newPrim(kind, o)
+end
+local Ld = {
+	bg     = ldPrim("Square", { x = 0, y = 0, w = vs.X + 4, h = vs.Y + 80, color = Color3.fromRGB(11, 11, 13), z = 0 }),
+	title  = ldPrim("Text", { text = "DRVN HUB", size = 44, center = true, color = C.hi, z = 3 }),
+	line   = ldPrim("Square", { w = 64, h = 2, color = C.accent, z = 3 }),
+	barBg  = ldPrim("Square", { w = 340, h = 6, color = C.elem, z = 2 }),
+	bar    = ldPrim("Square", { w = 0, h = 6, color = C.accent, z = 3 }),
+	barBd  = ldPrim("Square", { w = 340, h = 6, filled = false, color = C.border, z = 4 }),
+	status = ldPrim("Text", { text = "Initializing", size = 15, center = true, color = C.dim, z = 3 }),
+	pct    = ldPrim("Text", { text = "0%", size = 18, center = true, color = C.text, z = 3 }),
+}
+
+local function updateLoader(dt, vsz)
+	Loader.t = Loader.t + dt
+	local x = clamp(Loader.t / 2.8, 0, 1)
+	local prog = x < 0.5 and 2 * x * x or 1 - ((-2 * x + 2) ^ 2) / 2
+	local pct = math.floor(prog * 100 + 0.0001)
+	local stage = (pct < 20 and "Initializing") or (pct < 45 and "Loading aimbot") or (pct < 70 and "Loading visuals")
+		or (pct < 92 and "Loading misc") or "Finalizing"
+	if pct >= 100 then stage = "Done" end
+
+	local alpha = 1
+	if x >= 1 then
+		Loader.hold = Loader.hold + dt
+		if Loader.hold > 0.45 then
+			if Loader.fade == 0 then Win.open = true end
+			Loader.fade = Loader.fade + dt / 0.5
+			alpha = clamp(1 - Loader.fade, 0, 1)
+		end
+	end
+
+	local cx, cy = vsz.X / 2, vsz.Y / 2
+	Ld.bg.w, Ld.bg.h = vsz.X + 4, vsz.Y + 80
+	Ld.title.x, Ld.title.y = cx, cy - 86
+	Ld.line.x, Ld.line.y = cx - 32, cy - 28
+	Ld.barBg.x, Ld.barBg.y = cx - 170, cy + 6
+	Ld.barBd.x, Ld.barBd.y = cx - 170, cy + 6
+	Ld.bar.x, Ld.bar.y, Ld.bar.w = cx - 170, cy + 6, math.floor(340 * prog)
+	Ld.status.x, Ld.status.y, Ld.status.text = cx, cy + 24, stage .. "..."
+	Ld.pct.x, Ld.pct.y, Ld.pct.text = cx, cy + 46, tostring(pct) .. "%"
+	for _, p in pairs(Ld) do p.a = alpha end
+	if Loader.fade >= 1 then
+		Loader.active = false
+		for _, p in pairs(Ld) do p.a = 0 end
+	end
+end
+
+local function Section(ti, x, y, w, h, name, row)
+	local border = newPrim("Square", { x = x, y = y, w = w, h = h, filled = false, color = C.secBorder, tab = ti, z = 3, row = row })
+	local cover = newPrim("Square", { x = x + 11, y = y - 7, w = 100, h = 14, color = C.win, tab = ti, z = 4, row = row })
+	local lbl = newPrim("Text", { x = x + 16, y = y - 7, text = name, size = 13, color = C.text, tab = ti, z = 5, row = row })
+	elements[#elements + 1] = { update = function() cover.w = textWidth(lbl) + 10 end }
+	return border
+end
+
+local binds = {}
+local clearables = {}
+
+local function Toggle(ti, x, y, name, opts)
+	opts = opts or {}
+	local box  = newPrim("Square", { x = x, y = y, w = 13, h = 13, color = C.elem, tab = ti, z = 4, row = opts.row })
+	local bd   = newPrim("Square", { x = x, y = y, w = 13, h = 13, filled = false, color = C.border, tab = ti, z = 5, row = opts.row })
+	local fill = newPrim("Square", { x = x + 2, y = y + 2, w = 9, h = 9, color = C.accent, tab = ti, z = 6, a = 0, row = opts.row })
+	local lbl  = newPrim("Text", { x = x + 21, y = y - 1, text = name, size = 13, color = C.text, tab = ti, z = 5, row = opts.row })
+	local kp = opts.keybind and newPrim("Text", { x = x + 201, y = y - 1, text = "", size = 13, right = true, color = C.dim, tab = ti, z = 5, row = opts.row }) or nil
+	local on = opts.default and true or false
+	local t, h, kh = on and 1 or 0, 0, 0
+	local key = opts.key
+	local listening, flash, clock = false, 0, 0
+	local self = {}
+	local function setState(v)
+		on = v
+		if opts.callback then pcall(opts.callback, on) end
+	end
+	if on and opts.callback then pcall(opts.callback, on) end
+	self.flip = function() setState(not on) end
+	self.getKey = function() return key end
+	self.name = name
+	self.isOn = function() return on end
+	self.hoverKey = false
+	self.clear = function() key = nil; flash = 1 end
+	self.set = function(kc)
+		listening = false
+		if M.listener == self then M.listener = nil end
+		if kc == Enum.KeyCode.Escape then return end
+		key = (kc ~= Enum.KeyCode.Backspace) and kc or nil
+		flash = 1
+	end
+	self.update = function(dt)
+		clock = clock + dt
+		if listening and not live then
+			listening = false
+			if M.listener == self then M.listener = nil end
+		end
+		local use = usable(ti, self, opts.row)
+		local rs = opts.row and Shift[opts.row] or 0
+		local kw = kp and (textWidth(kp) + 8) or 0
+		if opts.anchor then opts.anchor.kLeft = x + 201 - (kp and textWidth(kp) or 0) end
+		local onKey = kp and use and inRect(x + 201 - kw, y - 2 + rs, kw + 4, 17)
+		local hov = use and not onKey and not (opts.anchor and opts.anchor.hot) and not (opts.arrow and opts.arrow.hot)
+			and inRect(x - 2, y - 2 + rs, 202, 17)
+		if use and M.pressed then
+			if onKey then
+				listening = true
+				M.listener = self
+				M.pressed = false
+			elseif hov then
+				setState(not on)
+				M.pressed = false
+			end
+		end
+		self.hoverKey = onKey and true or false
+		if listening and M.pressedRaw and not onKey then
+			listening = false
+			if M.listener == self then M.listener = nil end
+		end
+		h = damp(h, hov and 1 or 0, 16, dt)
+		kh = damp(kh, onKey and 1 or 0, 16, dt)
+		t = damp(t, on and 1 or 0, 16, dt)
+		flash = damp(flash, 0, 6, dt)
+		local s = 9 * t
+		fill.x, fill.y = x + 2 + (9 - s) / 2, y + 2 + (9 - s) / 2
+		fill.w, fill.h = s, s
+		fill.a = clamp(t * 2, 0, 1)
+		box.color = C.elem:Lerp(C.elemHover, h)
+		bd.color = C.border:Lerp(C.borderHover, h):Lerp(C.accent, t * 0.5)
+		lbl.color = C.text:Lerp(C.hi, h)
+		if kp then
+			if listening then
+				kp.text = "[...]"
+				kp.color = C.accent
+				kp.a = 0.45 + 0.55 * (math.sin(clock * 8) + 1) / 2
+			else
+				kp.text = "[" .. (key and key.Name or "None") .. "]"
+				kp.color = C.dim:Lerp(C.hi, kh):Lerp(C.accent, flash)
+				kp.a = 1
+			end
+		end
+	end
+	elements[#elements + 1] = self
+	if opts.keybind then
+		binds[#binds + 1] = self
+		clearables[#clearables + 1] = self
+	end
+	return self
+end
+
+local function ColorPicker(ti, rowY, anchor, default, callback, row)
+	local PW, PH, N, CELL, SEG = 176, 180, 14, 10, 28
+	local px, py = 52, rowY + 20
+	local hue, sat, val = default:ToHSV()
+	local color = default
+
+	local sw   = newPrim("Square", { x = 190, y = rowY, w = 13, h = 13, color = default, tab = ti, z = 5, row = row })
+	local swBd = newPrim("Square", { x = 190, y = rowY, w = 13, h = 13, filled = false, color = C.border, tab = ti, z = 6, row = row })
+
+	local pop = {}
+	local function P(kind, o)
+		o.tab = ti
+		o.row = row
+		local p = newPrim(kind, o)
+		p.a0 = o.a or 1
+		p.a = 0
+		pop[#pop + 1] = p
+		return p
+	end
+
+	P("Square", { x = px - 1, y = py - 1, w = PW + 2, h = PH + 2, filled = false, color = Color3.new(0, 0, 0), a = 0.5, z = 39 })
+	P("Square", { x = px, y = py, w = PW, h = PH, color = C.elemDark, z = 40 })
+	P("Square", { x = px, y = py, w = PW, h = PH, filled = false, color = C.borderHover, z = 41 })
+
+	local cells = {}
+	for j = 0, N - 1 do
+		for i = 0, N - 1 do
+			cells[#cells + 1] = {
+				p = P("Square", { x = px + 8 + i * CELL, y = py + 8 + j * CELL, w = CELL, h = CELL, color = C.hi, z = 42 }),
+				s = (i + 0.5) / N,
+				v = 1 - (j + 0.5) / N,
+			}
+		end
+	end
+	for k = 0, SEG - 1 do
+		P("Square", { x = px + 154, y = py + 8 + k * 5, w = 14, h = 5, color = Color3.fromHSV((k + 0.5) / SEG, 1, 1), z = 42 })
+	end
+	local curOut = P("Square", { x = 0, y = 0, w = 9, h = 9, filled = false, color = Color3.new(0, 0, 0), z = 44 })
+	local curIn = P("Square", { x = 0, y = 0, w = 7, h = 7, filled = false, color = C.hi, z = 45 })
+	local hueMark = P("Square", { x = px + 152, y = py, w = 18, h = 4, filled = false, color = C.hi, z = 44 })
+	local prev = P("Square", { x = px + 8, y = py + 156, w = 160, h = 16, color = default, z = 42 })
+	P("Square", { x = px + 8, y = py + 156, w = 160, h = 16, filled = false, color = C.border, z = 43 })
+
+	local lastHue = -1
+	local function recolor()
+		for _, c in ipairs(cells) do c.p.color = Color3.fromHSV(hue, c.s, c.v) end
+		lastHue = hue
+	end
+	recolor()
+
+	local open, t, hsw, dragSV, dragHue = false, 0, 0, false, false
+	local self = {}
+	local function close()
+		open, dragSV, dragHue = false, false, false
+		if M.modal == self then M.modal = nil end
+	end
+
+	self.update = function(dt)
+		local sx = anchor.kLeft - 19
+		sw.x, swBd.x = sx, sx
+		if open and (not live or tabAlpha[ti] < 0.5 or (row and (Vis[row] or 1) < 0.5)) then close() end
+
+		local use = usable(ti, self, row)
+		local rs = row and Shift[row] or 0
+		local hov = use and inRect(sx - 2, rowY - 2 + rs, 17, 17)
+		anchor.hot = hov and true or false
+		hsw = damp(hsw, (hov or open) and 1 or 0, 16, dt)
+		t = damp(t, open and 1 or 0, 16, dt)
+
+		if use and M.pressed then
+			if hov then
+				if open then
+					close()
+				else
+					open = true
+					M.modal = self
+				end
+				M.pressed = false
+			elseif open then
+				if inRect(px + 8, py + 8 + rs, 140, 140, true) then
+					dragSV = true
+				elseif inRect(px + 150, py + 8 + rs, 22, 140, true) then
+					dragHue = true
+				elseif not inRect(px, py + rs, PW, PH, true) then
+					close()
+				end
+				M.pressed = false
+			end
+		end
+
+		if (dragSV or dragHue) and (not M.down or not live) then
+			dragSV, dragHue = false, false
+		end
+
+		local ox, oy = Panels[ti].x, Panels[ti].y
+		local changed = false
+		if dragSV then
+			sat = clamp((M.pos.X - (ox + (px + 8) * S)) / (140 * S), 0, 1)
+			val = 1 - clamp((M.pos.Y - (oy + (py + 8 + rs) * S)) / (140 * S), 0, 1)
+			changed = true
+		end
+		if dragHue then
+			hue = clamp((M.pos.Y - (oy + (py + 8 + rs) * S)) / (140 * S), 0, 0.999)
+			changed = true
+		end
+		if changed then
+			color = Color3.fromHSV(hue, sat, val)
+			if callback then pcall(callback, color) end
+		end
+		if hue ~= lastHue then recolor() end
+
+		sw.color, prev.color = color, color
+		swBd.color = C.border:Lerp(C.borderHover, hsw)
+		curOut.x, curOut.y = px + 8 + sat * 140 - 4, py + 8 + (1 - val) * 140 - 4
+		curIn.x, curIn.y = curOut.x + 1, curOut.y + 1
+		hueMark.y = py + 8 + hue * 140 - 2
+		for _, p in ipairs(pop) do p.a = p.a0 * t end
+	end
+	elements[#elements + 1] = self
+end
+
+local function Slider(ti, x, y, w, name, min, max, default, callback, row)
+	local hgt = 19
+	local bg   = newPrim("Square", { x = x, y = y, w = w, h = hgt, color = C.elem, tab = ti, z = 4, row = row })
+	local fill = newPrim("Square", { x = x, y = y, w = 0, h = hgt, color = C.accent, tab = ti, z = 5, row = row })
+	local bd   = newPrim("Square", { x = x, y = y, w = w, h = hgt, filled = false, color = C.border, tab = ti, z = 6, row = row })
+	local txt  = newPrim("Text", { x = x + w / 2, y = y + 2, text = name, size = 13, center = true, color = C.hi, tab = ti, z = 7, row = row })
+	local value = default
+	if callback then pcall(callback, value) end
+	local disp = (value - min) / (max - min) * w
+	local h, dragging = 0, false
+	local self = {}
+	self.update = function(dt)
+		local use = usable(ti, self, row)
+		local rs = row and Shift[row] or 0
+		local hov = use and inRect(x, y + rs, w, hgt)
+		if hov and M.pressed then dragging = true; M.pressed = false end
+		if dragging and (not M.down or not live) then dragging = false end
+		if dragging then
+			local ox = Panels[ti].x
+			local rel = clamp((M.pos.X - (ox + x * S)) / (w * S), 0, 1)
+			local nv = math.floor(min + rel * (max - min) + 0.5)
+			if nv ~= value then
+				value = nv
+				if callback then pcall(callback, value) end
+			end
+		end
+		local target = (value - min) / (max - min) * w
+		disp = damp(disp, target, dragging and 40 or 18, dt)
+		h = damp(h, (hov or dragging) and 1 or 0, 16, dt)
+		fill.w = math.floor(disp + 0.5)
+		fill.a = fill.w > 0 and 1 or 0
+		fill.color = C.accent:Lerp(C.accentHi, h * 0.6)
+		bg.color = C.elem:Lerp(C.elemHover, h)
+		bd.color = C.border:Lerp(C.borderHover, h)
+		txt.text = name .. ": " .. tostring(value)
+	end
+	elements[#elements + 1] = self
+end
+
+local function Keybind(ti, x, y, w, name, default)
+	local lbl = newPrim("Text", { x = x + 1, y = y, text = name, size = 13, color = C.text, tab = ti, z = 5 })
+	local val = newPrim("Text", { x = x + w - 1, y = y, text = default and default.Name or "None", size = 13, right = true, color = C.text, tab = ti, z = 5 })
+	local key, listening, h, flash, clock = default, false, 0, 0, 0
+	local self = {}
+	self.hoverKey = false
+	self.clear = function() key = nil; flash = 1 end
+	clearables[#clearables + 1] = self
+	self.allowMouse = true
+	self.get = function() return key end
+	self.set = function(kc)
+		listening = false
+		if M.listener == self then M.listener = nil end
+		if kc == Enum.KeyCode.Escape then return end
+		key = (kc ~= Enum.KeyCode.Backspace) and kc or nil
+		flash = 1
+	end
+	self.update = function(dt)
+		clock = clock + dt
+		if listening and not live then listening = false; M.listener = nil end
+		local use = usable(ti, self)
+		local hov = use and inRect(x, y - 2, w, 18)
+		self.hoverKey = hov and true or false
+		h = damp(h, hov and 1 or 0, 16, dt)
+		flash = damp(flash, 0, 6, dt)
+		if use and M.pressed and hov then
+			listening = true
+			M.listener = self
+			M.pressed = false
+		elseif listening and M.pressedRaw and not hov then
+			listening = false
+			if M.listener == self then M.listener = nil end
+		end
+		lbl.color = C.text:Lerp(C.hi, h)
+		if listening then
+			val.text = "..."
+			val.color = C.accent
+			val.a = 0.45 + 0.55 * (math.sin(clock * 8) + 1) / 2
+		else
+			val.text = key and key.Name or "None"
+			val.color = C.text:Lerp(C.hi, h):Lerp(C.accent, flash)
+			val.a = 1
+		end
+	end
+	elements[#elements + 1] = self
+	return self
+end
+
+local function Dropdown(ti, x, y, w, name, options, default, callback, enabledFn)
+	local by = y + 18
+	local n = #options
+	local fullH = n * 18 + 2
+	local lab = newPrim("Text", { x = x + 1, y = y, text = name, size = 13, color = C.text, tab = ti, z = 5 })
+	local bg  = newPrim("Square", { x = x, y = by, w = w, h = 18, color = C.elem, tab = ti, z = 4 })
+	local bd  = newPrim("Square", { x = x, y = by, w = w, h = 18, filled = false, color = C.border, tab = ti, z = 5 })
+	local val = newPrim("Text", { x = x + 6, y = by + 3, text = default and options[default] or "Input Something", size = 11, color = C.dim, tab = ti, z = 6 })
+	local cl  = newPrim("Line", { color = C.dim, tab = ti, z = 6 })
+	local cr  = newPrim("Line", { color = C.dim, tab = ti, z = 6 })
+
+	local lbg = newPrim("Square", { x = x, y = by + 19, w = w, h = 0, color = C.elemDark, tab = ti, z = 20, a = 0 })
+	local lbd = newPrim("Square", { x = x, y = by + 19, w = w, h = 0, filled = false, color = C.borderHover, tab = ti, z = 21, a = 0 })
+	local rows = {}
+	for i, opt in ipairs(options) do
+		local ry = by + 19 + 1 + (i - 1) * 18
+		rows[i] = {
+			h = 0,
+			hl = newPrim("Square", { x = x + 1, y = ry, w = w - 2, h = 18, color = C.elemHover, tab = ti, z = 22, a = 0 }),
+			tx = newPrim("Text", { x = x + 8, y = ry + 3, text = opt, size = 11, color = C.dim, tab = ti, z = 23, a = 0 }),
+		}
+	end
+	local open, t, h, sel, en = false, 0, 0, default, 1
+	if default and callback then pcall(callback, options[default]) end
+	local self = {}
+	self.update = function(dt)
+		-- options are locked (dimmed) until their feature is enabled
+		en = damp(en, (enabledFn == nil or enabledFn()) and 1 or 0, 14, dt)
+		if open and (not live or tabAlpha[ti] < 0.5 or en < 0.5) then
+			open = false
+			if M.modal == self then M.modal = nil end
+		end
+		local use = usable(ti, self) and en > 0.6
+		local hov = use and inRect(x, by, w, 18)
+		h = damp(h, (hov or open) and 1 or 0, 16, dt)
+		t = damp(t, open and 1 or 0, 16, dt)
+
+		if use and M.pressed then
+			if open then
+				for i = 1, n do
+					if inRect(x, by + 19 + 1 + (i - 1) * 18, w, 18, true) then
+						sel = i
+						val.text = options[i]
+						if callback then pcall(callback, options[i]) end
+					end
+				end
+				open = false
+				M.modal = nil
+				M.pressed = false
+			elseif hov then
+				open = true
+				M.modal = self
+				M.pressed = false
+			end
+		end
+
+		local dim = 0.35 + 0.65 * en
+		lab.a, bg.a, bd.a, val.a, cl.a, cr.a = dim, dim, dim, dim, dim, dim
+
+		bg.color = C.elem:Lerp(C.elemHover, h)
+		bd.color = C.border:Lerp(C.borderHover, h):Lerp(C.accent, t * 0.5)
+		val.color = (sel and C.text or C.dim):Lerp(C.hi, h * 0.6)
+
+		local cx, cy = x + w - 11, by + 9
+		local s = 1 - 2 * t
+		local ey, my = cy - 1.5 * s, cy + 1.5 * s
+		cl.x, cl.y, cl.x2, cl.y2 = cx - 4, ey, cx, my
+		cr.x, cr.y, cr.x2, cr.y2 = cx, my, cx + 4, ey
+		cl.color = C.dim:Lerp(C.hi, h)
+		cr.color = cl.color
+
+		local ph = fullH * t
+		lbg.h, lbd.h = ph, ph
+		lbg.a, lbd.a = t, t
+		for i, r in ipairs(rows) do
+			local vis = (i * 18 + 1) <= ph + 0.5
+			local rh = open and inRect(x, by + 19 + 1 + (i - 1) * 18, w, 18, true)
+			r.h = damp(r.h, rh and 1 or 0, 20, dt)
+			r.hl.a = vis and r.h or 0
+			r.tx.a = vis and clamp(t * 1.4, 0, 1) or 0
+			r.tx.color = (sel == i) and C.accent or C.dim:Lerp(C.hi, r.h)
+		end
+	end
+	elements[#elements + 1] = self
+end
+
+local Expand = {}
+
+-- small chevron that appears next to a toggle once it is enabled.
+-- collapsed = up arrow, expanded = down arrow; click to open/close the options under the row
+local function Arrow(ti, cx, y, row, enabledFn)
+	local ex = Expand[row]
+	local cl = newPrim("Line", { color = C.dim, tab = ti, z = 6, row = row, a = 0 })
+	local cr = newPrim("Line", { color = C.dim, tab = ti, z = 6, row = row, a = 0 })
+	local en, hv = 0, 0
+	local self = { hot = false }
+	self.update = function(dt)
+		local on = enabledFn()
+		en = damp(en, on and 1 or 0, 14, dt)
+		if not on then ex.open = false end
+		local use = usable(ti, self) and en > 0.6
+		local s0 = Shift[row] or 0
+		self.hot = (use and inRect(cx - 8, y - 2 + s0, 16, 17)) and true or false
+		if self.hot and M.pressed then
+			ex.open = not ex.open
+			M.pressed = false
+		end
+		hv = damp(hv, self.hot and 1 or 0, 16, dt)
+		local s = 2 * ex.t - 1
+		local cy = y + 6.5
+		local ey, my = cy - 2 * s, cy + 2 * s
+		cl.x, cl.y, cl.x2, cl.y2 = cx - 4, ey, cx, my
+		cr.x, cr.y, cr.x2, cr.y2 = cx, my, cx + 4, ey
+		local col = C.dim:Lerp(C.hi, hv)
+		cl.color, cr.color = col, col
+		cl.a, cr.a = en, en
+	end
+	elements[#elements + 1] = self
+	return self
+end
+
+-- the list that drops down under a toggle (pick one option)
+local function OptionList(ti, x, y, w, row, options, default, callback)
+	local n = #options
+	local ph = n * 18 + 4
+	newPrim("Square", { x = x, y = y, w = w, h = ph, color = C.elemDark, tab = ti, z = 8, row = row })
+	newPrim("Square", { x = x, y = y, w = w, h = ph, filled = false, color = C.border, tab = ti, z = 9, row = row })
+	local rows = {}
+	for i, opt in ipairs(options) do
+		local ry = y + 2 + (i - 1) * 18
+		rows[i] = {
+			h = 0,
+			hl = newPrim("Square", { x = x + 2, y = ry, w = w - 4, h = 18, color = C.elemHover, a = 0, tab = ti, z = 9, row = row }),
+			mark = newPrim("Square", { x = x + 2, y = ry + 3, w = 2, h = 12, color = C.accent, a = 0, tab = ti, z = 10, row = row }),
+			tx = newPrim("Text", { x = x + 10, y = ry + 3, text = opt, size = 11, color = C.dim, tab = ti, z = 10, row = row }),
+		}
+	end
+	local sel = default
+	if callback then pcall(callback, options[sel]) end
+	local self = {}
+	self.update = function(dt)
+		local use = usable(ti, self, row)
+		local s0 = Shift[row] or 0
+		for i, r in ipairs(rows) do
+			local hov = use and inRect(x, y + 2 + (i - 1) * 18 + s0, w, 18)
+			if hov and M.pressed then
+				sel = i
+				M.pressed = false
+				if callback then pcall(callback, options[i]) end
+			end
+			r.h = damp(r.h, hov and 1 or 0, 20, dt)
+			r.hl.a = r.h * 0.9
+			r.mark.a = (sel == i) and 1 or 0
+			r.tx.color = (sel == i) and C.accent or C.dim:Lerp(C.hi, r.h)
+		end
+	end
+	elements[#elements + 1] = self
+	return self
+end
+
+local function Button(ti, x, y, w, h, name, callback, row)
+	local bg  = newPrim("Square", { x = x, y = y, w = w, h = h, color = C.elem, tab = ti, z = 4, row = row })
+	local bd  = newPrim("Square", { x = x, y = y, w = w, h = h, filled = false, color = C.border, tab = ti, z = 5, row = row })
+	local txt = newPrim("Text", { x = x + w / 2, y = y + (h - 13) / 2 - 1, text = name, size = 13, center = true, color = C.text, tab = ti, z = 6, row = row })
+	local hv = 0
+	local self = {}
+	self.update = function(dt)
+		local use = usable(ti, self, row)
+		local rs = row and Shift[row] or 0
+		local hov = use and inRect(x, y + rs, w, h)
+		if hov and M.pressed then
+			M.pressed = false
+			if callback then pcall(callback) end
+		end
+		hv = damp(hv, hov and 1 or 0, 16, dt)
+		bg.color = C.elem:Lerp(C.elemHover, hv)
+		bd.color = C.border:Lerp(C.accent, hv)
+		txt.color = C.text:Lerp(C.hi, hv)
+	end
+	elements[#elements + 1] = self
+	return self
+end
+
+local Freecam = { color = C.accent, active = false, speed = 60, yaw = 0, pitch = 0, pos = Vector3.zero, savedType = nil,
+	controls = nil, sinkBound = false, savedSpeed = nil, chamsOn = false }
+local Stretch = { active = false, fov = 100, y = 0.78, origFov = nil }
+local SINK_NAME = "HubFreecamSink"
+
+local function getControls()
+	local ok, controls = pcall(function()
+		local ps = LP:FindFirstChild("PlayerScripts")
+		local pm = ps and ps:FindFirstChild("PlayerModule")
+		return pm and require(pm):GetControls()
+	end)
+	if ok and controls then return controls end
+	return nil
+end
+
+local function freezeCharacter(freeze)
+	if freeze then
+		local controls = getControls()
+		local disabled = false
+		if controls then
+			disabled = pcall(function() controls:Disable() end)
+		end
+		if disabled then
+			Freecam.controls = controls
+		else
+			pcall(function()
+				CAS:BindActionAtPriority(SINK_NAME, function() return Enum.ContextActionResult.Sink end, false,
+					Enum.ContextActionPriority.High.Value,
+					Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D, Enum.KeyCode.Space,
+					Enum.KeyCode.Up, Enum.KeyCode.Down, Enum.KeyCode.Left, Enum.KeyCode.Right,
+					Enum.KeyCode.Thumbstick1)
+			end)
+			Freecam.sinkBound = true
+			local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				Freecam.savedSpeed = hum.WalkSpeed
+				hum.WalkSpeed = 0
+			end
+		end
+	else
+		if Freecam.controls then
+			local c = Freecam.controls
+			Freecam.controls = nil
+			pcall(function() c:Enable() end)
+		end
+		if Freecam.sinkBound then
+			Freecam.sinkBound = false
+			pcall(function() CAS:UnbindAction(SINK_NAME) end)
+			local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+			if hum and Freecam.savedSpeed then hum.WalkSpeed = Freecam.savedSpeed end
+			Freecam.savedSpeed = nil
+		end
+	end
+end
+
+local BLACK = Color3.new(0, 0, 0)
+
+local function getGuiParent()
+	local ok, p = pcall(function() return (gethui and gethui()) or game:GetService("CoreGui") end)
+	if ok and p then return p end
+	return LP:FindFirstChildOfClass("PlayerGui")
+end
+
+-- ============================ CHAMS ============================
+-- Engine-rendered chams: every body part is covered with thin always-on-top box slices.
+-- Gradient = the slices are coloured top -> bottom (head colour mixing down into the feet colour).
+local CHAMS_TRANSPARENCY = 0.45 -- 0 = solid, 1 = invisible
+local CHAM_SLICE = 0.6          -- target slice height in studs (smaller = smoother gradient)
+
+local function newChams()
+	return { char = nil, slices = {}, folder = nil, sig = nil, nextCheck = 0, count = -1, shown = false }
+end
+
+local function chamsDestroy(c)
+	if c.folder then pcall(function() c.folder:Destroy() end) end
+	c.folder, c.slices, c.char, c.sig, c.shown = nil, {}, nil, nil, false
+end
+
+local function chamsSetVisible(c, v)
+	if not c.folder then return end
+	if v and not c.shown then
+		pcall(function() c.folder.Parent = getGuiParent() end)
+		c.shown = true
+	elseif not v and c.shown then
+		pcall(function() c.folder.Parent = nil end)
+		c.shown = false
+	end
+end
+
+local function chamsBuild(c, char)
+	chamsDestroy(c)
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+	local rootCF = root.CFrame
+	local parts = {}
+	local minY, maxY = math.huge, -math.huge
+	for _, inst in ipairs(char:GetChildren()) do
+		if inst:IsA("BasePart") and inst.Name ~= "HumanoidRootPart" and inst.Transparency < 0.95 then
+			parts[#parts + 1] = inst
+			local lcf = rootCF:ToObjectSpace(inst.CFrame)
+			local hs = inst.Size / 2
+			local ey = math.abs(lcf.RightVector.Y) * hs.X + math.abs(lcf.UpVector.Y) * hs.Y + math.abs(lcf.LookVector.Y) * hs.Z
+			minY = math.min(minY, lcf.Position.Y - ey)
+			maxY = math.max(maxY, lcf.Position.Y + ey)
+		end
+	end
+	if #parts == 0 then return false end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "HubChams"
+	local range = math.max(maxY - minY, 0.01)
+	local slices = {}
+	for _, part in ipairs(parts) do
+		local n = math.clamp(math.ceil(part.Size.Y / CHAM_SLICE), 1, 5)
+		local sh = part.Size.Y / n
+		for i = 1, n do
+			local off = -part.Size.Y / 2 + sh * (i - 0.5)
+			local a = Instance.new("BoxHandleAdornment")
+			a.Adornee = part
+			a.AlwaysOnTop = true
+			a.ZIndex = 1
+			a.Transparency = CHAMS_TRANSPARENCY
+			a.Size = Vector3.new(part.Size.X, sh + 0.02, part.Size.Z)
+			a.CFrame = CFrame.new(0, off, 0)
+			a.Parent = folder
+			local cy = rootCF:ToObjectSpace(part.CFrame * CFrame.new(0, off, 0)).Position.Y
+			slices[#slices + 1] = { a = a, t = math.clamp((maxY - cy) / range, 0, 1) } -- 0 = top, 1 = bottom
+		end
+	end
+	c.folder, c.slices, c.char = folder, slices, char
+	c.count = #char:GetChildren()
+	c.sig, c.shown = nil, false
+	return true
+end
+
+-- top = main colour, bottom = optional second colour (gradient)
+local function chamsUpdate(c, char, top, bottom)
+	if not char then
+		chamsSetVisible(c, false)
+		return
+	end
+	local now = os.clock()
+	if c.char ~= char or now >= c.nextCheck then
+		c.nextCheck = now + 1
+		if c.char ~= char or not c.folder or c.count ~= #char:GetChildren() then
+			if not chamsBuild(c, char) then return end
+		end
+	end
+	if not c.folder then return end
+	local sig = tostring(top) .. "|" .. (bottom and tostring(bottom) or "-")
+	if sig ~= c.sig then
+		c.sig = sig
+		for _, sl in ipairs(c.slices) do
+			local col = bottom and top:Lerp(bottom, sl.t) or top
+			pcall(function() sl.a.Color3 = col end)
+		end
+	end
+	chamsSetVisible(c, true)
+end
+-- ========================== END CHAMS ==========================
+
+-- ======================= HIGHLIGHT CHAMS =======================
+-- Highlight look. Gradient = one Highlight per body part, each coloured by its height (top -> bottom).
+-- Roblox only renders ~31 Highlights at once, so the nearest players get the gradient first and
+-- anyone beyond the budget falls back to a single Highlight with the two colours mixed 50/50.
+local Chams = { style = "Highlight" } -- "Highlight" or "Boxes"
+local HL_MAX = 30
+local hlBudget = HL_MAX
+local HL_FILL, HL_OUTLINE = 0.5, 0.2
+
+local function newHl()
+	return { char = nil, whole = nil, parts = nil, info = nil, count = -1, nextCheck = 0,
+		wholeOn = false, partsOn = false, wholeSig = nil, partsSig = nil }
+end
+
+local function hlMake(adornee)
+	local ok, h = pcall(function()
+		local x = Instance.new("Highlight")
+		x.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		x.FillTransparency = HL_FILL
+		x.OutlineTransparency = HL_OUTLINE
+		x.Enabled = false
+		x.Adornee = adornee
+		x.Parent = getGuiParent()
+		return x
+	end)
+	return ok and h or nil
+end
+
+local function hlKill(h)
+	if h then pcall(function() h:Destroy() end) end
+end
+
+local function hlClearParts(c)
+	if c.parts then
+		for _, e in ipairs(c.parts) do hlKill(e.h) end
+	end
+	c.parts, c.partsOn, c.partsSig = nil, false, nil
+end
+
+local function hlDestroy(c)
+	hlKill(c.whole)
+	hlClearParts(c)
+	c.whole, c.char, c.info, c.wholeOn, c.wholeSig, c.count = nil, nil, nil, false, nil, -1
+end
+
+local function hlHide(c)
+	if c.whole and c.wholeOn then
+		pcall(function() c.whole.Enabled = false end)
+		c.wholeOn = false
+	end
+	if c.parts and c.partsOn then
+		for _, e in ipairs(c.parts) do
+			if e.h then pcall(function() e.h.Enabled = false end) end
+		end
+		c.partsOn = false
+	end
+end
+
+-- per-part height (0 = top of the body, 1 = feet), measured in the root's frame
+local function hlBuildInfo(c, char)
+	local info = {}
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if root then
+		local rootCF = root.CFrame
+		local minY, maxY = math.huge, -math.huge
+		for _, inst in ipairs(char:GetChildren()) do
+			if inst:IsA("BasePart") and inst.Name ~= "HumanoidRootPart" and inst.Transparency < 0.95 then
+				local lcf = rootCF:ToObjectSpace(inst.CFrame)
+				local hs = inst.Size / 2
+				local ey = math.abs(lcf.RightVector.Y) * hs.X + math.abs(lcf.UpVector.Y) * hs.Y + math.abs(lcf.LookVector.Y) * hs.Z
+				local cy = lcf.Position.Y
+				minY = math.min(minY, cy - ey)
+				maxY = math.max(maxY, cy + ey)
+				info[#info + 1] = { part = inst, cy = cy }
+			end
+		end
+		local range = math.max(maxY - minY, 0.01)
+		for _, e in ipairs(info) do e.t = math.clamp((maxY - e.cy) / range, 0, 1) end
+	end
+	c.info = info
+	c.count = #char:GetChildren()
+end
+
+local function hlUpdate(c, char, top, bottom, force)
+	if not char then
+		hlHide(c)
+		return
+	end
+	if c.char ~= char then
+		hlDestroy(c)
+		c.char = char
+	end
+	local now = os.clock()
+	if not c.info or now >= c.nextCheck then
+		c.nextCheck = now + 1
+		if not c.info or c.count ~= #char:GetChildren() then
+			hlClearParts(c)
+			hlBuildInfo(c, char)
+		end
+	end
+	local info = c.info
+	local nParts = info and #info or 0
+
+	if bottom and nParts > 0 and (force or hlBudget >= nParts) then
+		-- full gradient: one Highlight per part
+		if not force then hlBudget = hlBudget - nParts end
+		if not c.parts then
+			c.parts = {}
+			for i, e in ipairs(info) do c.parts[i] = { h = hlMake(e.part), t = e.t } end
+			c.partsSig = nil
+		end
+		local sig = tostring(top) .. "|" .. tostring(bottom)
+		if sig ~= c.partsSig then
+			c.partsSig = sig
+			for _, e in ipairs(c.parts) do
+				if e.h then
+					local col = top:Lerp(bottom, e.t)
+					pcall(function()
+						e.h.FillColor = col
+						e.h.OutlineColor = col
+					end)
+				end
+			end
+		end
+		if not c.partsOn then
+			for _, e in ipairs(c.parts) do
+				if e.h then pcall(function() e.h.Enabled = true end) end
+			end
+			c.partsOn = true
+		end
+		if c.whole and c.wholeOn then
+			pcall(function() c.whole.Enabled = false end)
+			c.wholeOn = false
+		end
+	elseif force or hlBudget >= 1 then
+		-- single Highlight (solid colour, or the two colours mixed when over budget)
+		if not force then hlBudget = hlBudget - 1 end
+		if not c.whole then
+			c.whole = hlMake(char)
+			c.wholeSig = nil
+		end
+		if c.whole then
+			local col = bottom and top:Lerp(bottom, 0.5) or top
+			if col ~= c.wholeSig then
+				c.wholeSig = col
+				pcall(function()
+					c.whole.FillColor = col
+					c.whole.OutlineColor = col
+				end)
+			end
+			if not c.wholeOn then
+				pcall(function() c.whole.Enabled = true end)
+				c.wholeOn = true
+			end
+		end
+		if c.parts and c.partsOn then
+			for _, e in ipairs(c.parts) do
+				if e.h then pcall(function() e.h.Enabled = false end) end
+			end
+			c.partsOn = false
+		end
+	else
+		hlHide(c)
+	end
+end
+-- ===================== END HIGHLIGHT CHAMS =====================
+
+-- one handle that can use either style (switchable from the menu)
+local function newChamsAny()
+	return { box = newChams(), hl = newHl() }
+end
+
+local function chamsAnyUpdate(c, char, top, bottom, force)
+	if Chams.style == "Highlight" then
+		chamsSetVisible(c.box, false)
+		hlUpdate(c.hl, char, top, bottom, force)
+	else
+		hlHide(c.hl)
+		chamsUpdate(c.box, char, top, bottom)
+	end
+end
+
+local function chamsAnyHide(c)
+	chamsSetVisible(c.box, false)
+	hlHide(c.hl)
+end
+
+local function chamsAnyDestroy(c)
+	chamsDestroy(c.box)
+	hlDestroy(c.hl)
+end
+
+-- freecam chams use the same system (solid colour)
+local freecamChams = newChamsAny()
+
+local function destroyChams()
+	Freecam.chamsOn = false
+	chamsAnyDestroy(freecamChams)
+end
+
+local function createChams()
+	Freecam.chamsOn = true
+end
+
+local function updateChams()
+	chamsAnyUpdate(freecamChams, LP.Character, Freecam.color, nil, true)
+end
+
+local function setFreecam(on)
+	local cam = Workspace.CurrentCamera
+	if not cam or on == Freecam.active then return end
+	Freecam.active = on
+	if on then
+		Freecam.savedType = cam.CameraType
+		Freecam.pos = cam.CFrame.Position
+		local rx, ry = cam.CFrame:ToOrientation()
+		Freecam.pitch, Freecam.yaw = rx, ry
+		cam.CameraType = Enum.CameraType.Scriptable
+		freezeCharacter(true)
+		createChams()
+	else
+		UIS.MouseBehavior = Enum.MouseBehavior.Default
+		cam.CameraType = Freecam.savedType or Enum.CameraType.Custom
+		freezeCharacter(false)
+		destroyChams()
+	end
+end
+
+local function setStretch(on)
+	local cam = Workspace.CurrentCamera
+	if on == Stretch.active then return end
+	Stretch.active = on
+	if cam then
+		if on then
+			Stretch.origFov = cam.FieldOfView
+		else
+			cam.FieldOfView = Stretch.origFov or 70
+		end
+	end
+end
+
+local aimStep = nil -- assigned by the AIMBOT block
+local espStep = nil -- assigned by the ESP block; runs after the camera was moved/stretched
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+
+	if Freecam.active then
+		if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+			UIS.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+			local delta = UIS:GetMouseDelta()
+			Freecam.yaw = Freecam.yaw - delta.X * 0.004
+			Freecam.pitch = math.clamp(Freecam.pitch - delta.Y * 0.004, -1.5, 1.5)
+		else
+			UIS.MouseBehavior = Enum.MouseBehavior.Default
+		end
+
+		local rot = CFrame.Angles(0, Freecam.yaw, 0) * CFrame.Angles(Freecam.pitch, 0, 0)
+		local move = Vector3.zero
+		if not UIS:GetFocusedTextBox() then
+			if UIS:IsKeyDown(Enum.KeyCode.W) then move = move + rot.LookVector end
+			if UIS:IsKeyDown(Enum.KeyCode.S) then move = move - rot.LookVector end
+			if UIS:IsKeyDown(Enum.KeyCode.D) then move = move + rot.RightVector end
+			if UIS:IsKeyDown(Enum.KeyCode.A) then move = move - rot.RightVector end
+			if UIS:IsKeyDown(Enum.KeyCode.E) then move = move + Vector3.yAxis end
+			if UIS:IsKeyDown(Enum.KeyCode.Q) then move = move - Vector3.yAxis end
+		end
+
+		local mult = UIS:IsKeyDown(Enum.KeyCode.LeftShift) and 2.5 or 1
+		if move.Magnitude > 0 then
+			Freecam.pos = Freecam.pos + move.Unit * Freecam.speed * mult * dt
+		end
+		cam.CFrame = CFrame.new(Freecam.pos) * rot
+	end
+
+	if aimStep then
+		if Stretch.active then Stretch.baseCF = cam.CFrame end
+		aimStep(cam, dt)
+	end
+
+	if Stretch.active then
+		Stretch.baseCF = cam.CFrame -- camera before stretching (ESP projects from this)
+		cam.FieldOfView = Stretch.fov
+		cam.CFrame = cam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, Stretch.y, 0, 0, 0, 1)
+	end
+
+	if Freecam.chamsOn then updateChams() end
+	if espStep then espStep(cam) end
+end)
+
+local groups = {}
+
+local function Group(x, y, w, h)
+	local g = { x = x, y = y, w = w, h = h, alpha = 0, enabled = false, glow = 0, dragging = false, dox = 0, doy = 0 }
+	groups[#groups + 1] = g
+	return g
+end
+
+local function gprim(g, kind, o)
+	o.group = g
+	return newPrim(kind, o)
+end
+
+local KB_ROWS = 8
+local KeybindList = Group(12, math.floor(vs.Y * 0.35), 170, 28)
+do
+	local g = KeybindList
+	local bg = gprim(g, "Square", { x = 0, y = 0, w = 170, h = 28, color = C.win, a = 0.94, z = 30 })
+	local bd = gprim(g, "Square", { x = 0, y = 0, w = 170, h = 28, filled = false, color = C.border, z = 31 })
+	gprim(g, "Square", { x = 0, y = 0, w = 170, h = 2, color = C.accent, z = 32 })
+	local glow = gprim(g, "Square", { x = -1, y = -1, w = 172, h = 30, filled = false, color = C.accentHi, a = 0, z = 35 })
+	gprim(g, "Text", { x = 8, y = 7, text = "KEYBINDS", size = 12, color = C.hi, z = 33 })
+	local rows = {}
+	for i = 1, KB_ROWS do
+		local y = 26 + (i - 1) * 17
+		rows[i] = {
+			vis = 0, onA = 0,
+			name = gprim(g, "Text", { x = 8, y = y, text = "", size = 12, color = C.dim, a = 0, z = 33 }),
+			key = gprim(g, "Text", { x = 162, y = y, text = "", size = 12, right = true, color = C.dim, a = 0, z = 33 }),
+		}
+	end
+
+	elements[#elements + 1] = { update = function(dt)
+		g.alpha = damp(g.alpha, g.enabled and 1 or 0, 12, dt)
+		g.glow = damp(g.glow, (live and g.enabled) and 1 or 0, 12, dt)
+		glow.a = g.glow * 0.7
+		if g.alpha < 0.01 then return end
+
+		local entries = { { name = "Menu", key = TOGGLE_KEY, on = Win.open } }
+		for _, b in ipairs(binds) do
+			local k = b.getKey()
+			if k then entries[#entries + 1] = { name = b.name, key = k, on = b.isOn() } end
+		end
+
+		local n = math.min(#entries, KB_ROWS)
+		g.h = damp(g.h, 28 + n * 17, 14, dt)
+		bg.h, bd.h, glow.h = g.h, g.h, g.h + 2
+
+		for i, r in ipairs(rows) do
+			local e = entries[i]
+			r.vis = damp(r.vis, e and 1 or 0, 14, dt)
+			if e then
+				r.name.text = e.name
+				r.key.text = "[" .. e.key.Name .. "]"
+				r.onA = damp(r.onA, e.on and 1 or 0, 14, dt)
+			end
+			local col = C.dim:Lerp(C.accentHi, r.onA)
+			r.name.color, r.key.color = col, col
+			r.name.a, r.key.a = r.vis, r.vis
+		end
+	end }
+end
+
+-- ============================ WATERMARK ============================
+local WM = { enabled = false, fps = true, name = true, game = false }
+local gameName = game.Name
+task.spawn(function()
+	local ok, info = pcall(function()
+		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+	end)
+	if ok and info and type(info.Name) == "string" and #info.Name > 0 then gameName = info.Name end
+end)
+
+local WatermarkG = Group(12, 12, 160, 22)
+do
+	local g = WatermarkG
+	local bg  = gprim(g, "Square", { x = 0, y = 0, w = 160, h = 22, color = C.win, a = 0.93, z = 30 })
+	local bd  = gprim(g, "Square", { x = 0, y = 0, w = 160, h = 22, filled = false, color = C.border, z = 31 })
+	local ac  = gprim(g, "Square", { x = 0, y = 0, w = 160, h = 2, color = C.accent, z = 32 })
+	local txt = gprim(g, "Text", { x = 10, y = 5, text = TITLE, size = 12, color = C.hi, z = 33 })
+	local fpsAcc, fpsFrames, fps = 0, 0, 60
+
+	elements[#elements + 1] = { update = function(dt)
+		fpsAcc = fpsAcc + RawDT
+		fpsFrames = fpsFrames + 1
+		if fpsAcc >= 0.5 then
+			fps = math.floor(fpsFrames / fpsAcc + 0.5)
+			fpsAcc, fpsFrames = 0, 0
+		end
+
+		local parts = {}
+		if WM.name then parts[#parts + 1] = TITLE end
+		if WM.fps then parts[#parts + 1] = tostring(fps) .. " FPS" end
+		if WM.game then parts[#parts + 1] = gameName end
+
+		g.alpha = damp(g.alpha, (WM.enabled and #parts > 0) and 1 or 0, 12, dt)
+		if g.alpha < 0.01 then return end
+
+		txt.text = table.concat(parts, "  |  ")
+		local w = textWidth(txt) + 20
+		g.w = w
+		bg.w, bd.w, ac.w = w, w, w
+	end }
+end
+
+-- ============================ ESP ============================
+local ESP = {
+	enabled = false, box = false, name = false, dist = false, health = false,
+	tracers = false, skeleton = false, chams = false, gradient = false,
+	teamCheck = false, maxDist = 1000,
+	boxType = "2D Box", distUnit = "Meters", healthStyle = "Health Bar",
+	boxColor = C.accent, tracerColor = C.accent, skelColor = C.hi,
+	chamColor = C.accent, chamColor2 = Color3.fromRGB(90, 140, 255),
+}
+local STUD_TO_METER = 0.28
+local espObjs = {}
+
+local R15_BONES = {
+	{ "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+	{ "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+	{ "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+	{ "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+	{ "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6_BONES = {
+	{ "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+	{ "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local EDGES = {
+	{ 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 },
+	{ 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 },
+	{ 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 },
+}
+
+local function newDraw(kind, props)
+	local d = Drawing.new(kind)
+	for k, v in pairs(props) do pcall(function() d[k] = v end) end
+	d.Visible = false
+	return d
+end
+
+local function ensureLines(o, key, n, th, col, z)
+	local t = o[key]
+	if t then return t end
+	t = {}
+	for i = 1, n do t[i] = newDraw("Line", { Thickness = th, Color = col, ZIndex = z }) end
+	o[key] = t
+	return t
+end
+
+local function hideList(t)
+	if t then for _, l in ipairs(t) do l.Visible = false end end
+end
+
+local function getEsp(pl)
+	local o = espObjs[pl]
+	if o then return o end
+	local font = nil
+	pcall(function() font = Drawing.Fonts.UI end)
+	o = {
+		boxOut = newDraw("Square", { Filled = false, Thickness = 3, Color = BLACK, ZIndex = 1 }),
+		box    = newDraw("Square", { Filled = false, Thickness = 1, Color = ESP.boxColor, ZIndex = 2 }),
+		hpBg   = newDraw("Square", { Filled = true, Color = BLACK, ZIndex = 1 }),
+		hpFill = newDraw("Square", { Filled = true, Color = C.hi, ZIndex = 2 }),
+		hpText = newDraw("Text", { Size = 12, Center = false, Outline = true, OutlineColor = BLACK, Color = C.hi, Font = font, ZIndex = 3 }),
+		name   = newDraw("Text", { Size = 13, Center = true, Outline = true, OutlineColor = BLACK, Color = C.hi, Font = font, ZIndex = 3 }),
+		dist   = newDraw("Text", { Size = 12, Center = true, Outline = true, OutlineColor = BLACK, Color = C.hi, Font = font, ZIndex = 3 }),
+		tracer = newDraw("Line", { Thickness = 1, Color = ESP.tracerColor, ZIndex = 2 }),
+		skel   = {},
+	}
+	for i = 1, #R15_BONES do
+		o.skel[i] = newDraw("Line", { Thickness = 1, Color = ESP.skelColor, ZIndex = 2 })
+	end
+	espObjs[pl] = o
+	return o
+end
+
+local function hideBoxDraw(o)
+	o.boxOut.Visible = false
+	o.box.Visible = false
+	o.hpBg.Visible = false
+	o.hpFill.Visible = false
+	o.hpText.Visible = false
+	o.name.Visible = false
+	o.dist.Visible = false
+	o.tracer.Visible = false
+	hideList(o.corner)
+	hideList(o.cornerOut)
+	hideList(o.edges)
+end
+
+local function hideDraw(o)
+	hideBoxDraw(o)
+	hideList(o.skel)
+end
+
+local function hideEsp(o)
+	hideDraw(o)
+	if o.chams then chamsAnyHide(o.chams) end
+end
+
+local function removeEsp(pl)
+	local o = espObjs[pl]
+	if not o then return end
+	espObjs[pl] = nil
+	local function kill(d)
+		pcall(function() if d.Remove then d:Remove() elseif d.Destroy then d:Destroy() end end)
+	end
+	for _, k in ipairs({ "boxOut", "box", "hpBg", "hpFill", "hpText", "name", "dist", "tracer" }) do kill(o[k]) end
+	for _, k in ipairs({ "skel", "corner", "cornerOut", "edges" }) do
+		if o[k] then for _, l in ipairs(o[k]) do kill(l) end end
+	end
+	if o.chams then chamsAnyDestroy(o.chams) end
+end
+
+local function espCleanup()
+	local list = {}
+	for pl in pairs(espObjs) do list[#list + 1] = pl end
+	for _, pl in ipairs(list) do removeEsp(pl) end
+end
+
+-- world -> screen that matches the stretched picture.
+-- Stretch squashes the camera's vertical axis, so the engine's own projection no longer lines up;
+-- when stretch is on we project from the un-stretched camera and apply the same vertical squash.
+local function w2v(cam, wp)
+	if not Stretch.active or not Stretch.baseCF then
+		return (cam:WorldToViewportPoint(wp))
+	end
+	local rel = Stretch.baseCF:PointToObjectSpace(wp)
+	local depth = -rel.Z
+	if depth <= 0 then return Vector3.new(0, 0, depth) end
+	local vsz = cam.ViewportSize
+	local f = 1 / math.tan(math.rad(cam.FieldOfView) / 2)
+	local nx = (rel.X / depth) * f / (vsz.X / vsz.Y)
+	local ny = (rel.Y / depth) * f * Stretch.y
+	return Vector3.new(vsz.X / 2 + nx * vsz.X / 2, vsz.Y / 2 - ny * vsz.Y / 2, depth)
+end
+
+local CORNERS = {}
+for _, sx in ipairs({ -1, 1 }) do
+	for _, sy in ipairs({ -1, 1 }) do
+		for _, sz in ipairs({ -1, 1 }) do
+			CORNERS[#CORNERS + 1] = Vector3.new(sx, sy, sz)
+		end
+	end
+end
+
+-- body parts only (accessories/tools live in sub-instances, so they are ignored)
+local function getBodyParts(o, char)
+	local now = os.clock()
+	if o.partsChar ~= char or now >= (o.partsNext or 0) then
+		o.partsChar, o.partsNext = char, now + 1
+		local list = {}
+		for _, inst in ipairs(char:GetChildren()) do
+			if inst:IsA("BasePart") and inst.Name ~= "HumanoidRootPart" then
+				list[#list + 1] = inst
+			end
+		end
+		if #list == 0 then
+			local r = char:FindFirstChild("HumanoidRootPart")
+			if r then list[1] = r end
+		end
+		o.parts = list
+	end
+	return o.parts
+end
+
+-- tight 2D box: project every corner of every body part and take min/max
+local function computeBox(cam, parts)
+	local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+	for _, part in ipairs(parts) do
+		local cf, hs = part.CFrame, part.Size / 2
+		for _, c in ipairs(CORNERS) do
+			local v = w2v(cam, cf * Vector3.new(c.X * hs.X, c.Y * hs.Y, c.Z * hs.Z))
+			if v.Z <= 0 then return false end
+			if v.X < minX then minX = v.X end
+			if v.X > maxX then maxX = v.X end
+			if v.Y < minY then minY = v.Y end
+			if v.Y > maxY then maxY = v.Y end
+		end
+	end
+	if minX == math.huge then return false end
+	return true, minX, minY, maxX, maxY
+end
+
+-- 3D box: oriented to the player's facing direction (yaw only), sized from body parts
+local function compute3D(cam, root, parts)
+	local base = root.Position
+	local look = root.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	local cf = flat.Magnitude > 0.01 and CFrame.lookAt(base, base + flat) or CFrame.new(base)
+	local inv = cf:Inverse()
+	local inf = math.huge
+	local mnx, mny, mnz, mxx, mxy, mxz = inf, inf, inf, -inf, -inf, -inf
+	for _, part in ipairs(parts) do
+		local lcf = inv * part.CFrame
+		local hs = part.Size / 2
+		local r, u, l = lcf.RightVector, lcf.UpVector, lcf.LookVector
+		local ex = math.abs(r.X) * hs.X + math.abs(u.X) * hs.Y + math.abs(l.X) * hs.Z
+		local ey = math.abs(r.Y) * hs.X + math.abs(u.Y) * hs.Y + math.abs(l.Y) * hs.Z
+		local ez = math.abs(r.Z) * hs.X + math.abs(u.Z) * hs.Y + math.abs(l.Z) * hs.Z
+		local p = lcf.Position
+		if p.X - ex < mnx then mnx = p.X - ex end
+		if p.X + ex > mxx then mxx = p.X + ex end
+		if p.Y - ey < mny then mny = p.Y - ey end
+		if p.Y + ey > mxy then mxy = p.Y + ey end
+		if p.Z - ez < mnz then mnz = p.Z - ez end
+		if p.Z + ez > mxz then mxz = p.Z + ez end
+	end
+	if mnx == inf then return false end
+	local xs, ys, zs = { mnx, mxx }, { mny, mxy }, { mnz, mxz }
+	local pts = {}
+	local minX, minY, maxX, maxY = inf, inf, -inf, -inf
+	for zi = 0, 1 do
+		for yi = 0, 1 do
+			for xi = 0, 1 do
+				local v = w2v(cam, cf * Vector3.new(xs[xi + 1], ys[yi + 1], zs[zi + 1]))
+				if v.Z <= 0 then return false end
+				pts[1 + xi + 2 * yi + 4 * zi] = Vector2.new(v.X, v.Y)
+				if v.X < minX then minX = v.X end
+				if v.X > maxX then maxX = v.X end
+				if v.Y < minY then minY = v.Y end
+				if v.Y > maxY then maxY = v.Y end
+			end
+		end
+	end
+	return true, minX, minY, maxX, maxY, pts
+end
+
+local function drawWidth(d)
+	local ok, w = pcall(function() return d.TextBounds.X end)
+	if ok and type(w) == "number" and w > 1 then return w end
+	return #d.Text * 6.5
+end
+
+conns[#conns + 1] = Players.PlayerRemoving:Connect(removeEsp)
+
+local HP_LOW, HP_HIGH = Color3.fromRGB(255, 60, 60), Color3.fromRGB(60, 255, 90)
+
+espStep = function(cam)
+	local vsz = cam.ViewportSize
+	local myRoot = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	local from3 = myRoot and myRoot.Position or cam.CFrame.Position
+
+	hlBudget = HL_MAX - (Freecam.chamsOn and 1 or 0)
+	local players = Players:GetPlayers()
+	local dc = {}
+	for _, pl in ipairs(players) do
+		local r = pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+		dc[pl] = r and (r.Position - from3).Magnitude or math.huge
+	end
+	table.sort(players, function(a, b) return dc[a] < dc[b] end)
+
+	for _, pl in ipairs(players) do
+		if pl ~= LP then
+			local o = espObjs[pl]
+			local char = pl.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local show = ESP.enabled and hum ~= nil and root ~= nil and hum.Health > 0
+			if show and ESP.teamCheck and pl.Team ~= nil and pl.Team == LP.Team then show = false end
+			local dist = 0
+			if show then
+				dist = (root.Position - from3).Magnitude
+				if dist > ESP.maxDist then show = false end
+			end
+			if show then
+				-- performance: nothing is computed or drawn for players that are off screen
+				local rv = w2v(cam, root.Position)
+				local mg = clamp(2600 / math.max(rv.Z, 1), 0, 600) + 40
+				if rv.Z <= 0 or rv.X < -mg or rv.X > vsz.X + mg or rv.Y < -mg or rv.Y > vsz.Y + mg then
+					show = false
+				end
+			end
+
+			if not show then
+				if o then hideEsp(o) end
+			else
+				o = o or getEsp(pl)
+
+				-- chams (engine-rendered, vertical colour mix)
+				if ESP.chams then
+					o.chams = o.chams or newChamsAny()
+					chamsAnyUpdate(o.chams, char, ESP.chamColor, ESP.gradient and ESP.chamColor2 or nil)
+				elseif o.chams then
+					chamsAnyHide(o.chams)
+				end
+
+				-- screen bounds
+				local needBounds = ESP.box or ESP.name or ESP.dist or ESP.health or ESP.tracers
+				local ok, minX, minY, maxX, maxY, pts = false, 0, 0, 0, 0, nil
+				local is3D = ESP.box and ESP.boxType == "3D Box"
+				if needBounds then
+					local parts = getBodyParts(o, char)
+					if is3D then
+						ok, minX, minY, maxX, maxY, pts = compute3D(cam, root, parts)
+					else
+						ok, minX, minY, maxX, maxY = computeBox(cam, parts)
+					end
+				end
+
+				if needBounds and ok then
+					local x = math.floor(minX) - 1
+					local y = math.floor(minY) - 1
+					local w = math.ceil(maxX - minX) + 2
+					local h = math.ceil(maxY - minY) + 2
+					local cx = x + w / 2
+
+					-- box styles
+					local box2D = ESP.box and ESP.boxType == "2D Box"
+					o.boxOut.Visible = box2D
+					o.box.Visible = box2D
+					if box2D then
+						o.boxOut.Position, o.boxOut.Size = Vector2.new(x, y), Vector2.new(w, h)
+						o.box.Position, o.box.Size = Vector2.new(x, y), Vector2.new(w, h)
+						o.box.Color = ESP.boxColor
+					end
+
+					if ESP.box and ESP.boxType == "Corner Box" then
+						local outL = ensureLines(o, "cornerOut", 8, 3, BLACK, 1)
+						local colL = ensureLines(o, "corner", 8, 1, ESP.boxColor, 2)
+						local lx = math.max(math.floor(w * 0.3), 3)
+						local ly = math.max(math.floor(h * 0.2), 3)
+						local x2, y2 = x + w, y + h
+						local segs = {
+							{ x, y, x + lx, y }, { x, y, x, y + ly },
+							{ x2, y, x2 - lx, y }, { x2, y, x2, y + ly },
+							{ x, y2, x + lx, y2 }, { x, y2, x, y2 - ly },
+							{ x2, y2, x2 - lx, y2 }, { x2, y2, x2, y2 - ly },
+						}
+						for i, sg in ipairs(segs) do
+							local a, b = outL[i], colL[i]
+							a.From, a.To, a.Visible = Vector2.new(sg[1], sg[2]), Vector2.new(sg[3], sg[4]), true
+							b.From, b.To, b.Visible = Vector2.new(sg[1], sg[2]), Vector2.new(sg[3], sg[4]), true
+							b.Color = ESP.boxColor
+						end
+					else
+						hideList(o.corner)
+						hideList(o.cornerOut)
+					end
+
+					if is3D and pts then
+						local ed = ensureLines(o, "edges", 12, 1, ESP.boxColor, 2)
+						for i, e in ipairs(EDGES) do
+							local l = ed[i]
+							l.From, l.To, l.Visible = pts[e[1]], pts[e[2]], true
+							l.Color = ESP.boxColor
+						end
+					else
+						hideList(o.edges)
+					end
+
+					-- name (top stack)
+					o.name.Visible = ESP.name
+					if ESP.name then
+						o.name.Text = pl.Name
+						o.name.Position = Vector2.new(cx, y - 16)
+					end
+
+					-- distance (bottom stack): meters or studs
+					o.dist.Visible = ESP.dist
+					if ESP.dist then
+						if ESP.distUnit == "Meters" then
+							o.dist.Text = tostring(math.floor(dist * STUD_TO_METER + 0.5)) .. " m"
+						else
+							o.dist.Text = tostring(math.floor(dist + 0.5)) .. " studs"
+						end
+						o.dist.Position = Vector2.new(cx, y + h + 2)
+					end
+
+					-- health: bar on the left, text sits left of the bar (never over name/distance)
+					local style = ESP.healthStyle
+					local showBar = ESP.health and (style == "Health Bar" or style == "Both")
+					local showTxt = ESP.health and (style == "Text" or style == "Both")
+					local frac = clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+					local fh = math.floor(h * frac)
+					local hpCol = HP_LOW:Lerp(HP_HIGH, frac)
+
+					o.hpBg.Visible = showBar
+					o.hpFill.Visible = showBar
+					if showBar then
+						o.hpBg.Position, o.hpBg.Size = Vector2.new(x - 6, y - 1), Vector2.new(4, h + 2)
+						o.hpFill.Position, o.hpFill.Size = Vector2.new(x - 5, y + h - fh), Vector2.new(2, fh)
+						o.hpFill.Color = hpCol
+					end
+
+					o.hpText.Visible = showTxt
+					if showTxt then
+						o.hpText.Text = tostring(math.floor(frac * 100 + 0.5)) .. "%"
+						o.hpText.Color = hpCol
+						local right = showBar and (x - 9) or (x - 4)
+						local ty = y + h - fh - 6
+						ty = math.max(math.min(ty, y + h - 12), y)
+						o.hpText.Position = Vector2.new(right - drawWidth(o.hpText), ty)
+					end
+
+					-- tracer ends below the distance label so the line never crosses it
+					o.tracer.Visible = ESP.tracers
+					if ESP.tracers then
+						local endY = y + h
+						if ESP.dist then endY = y + h + 16 end
+						o.tracer.From = Vector2.new(vsz.X / 2, vsz.Y)
+						o.tracer.To = Vector2.new(cx, endY)
+						o.tracer.Color = ESP.tracerColor
+					end
+				else
+					hideBoxDraw(o)
+				end
+
+				-- skeleton
+				local bones = char:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
+				for i, pair in ipairs(bones) do
+					local line = o.skel[i]
+					local a, b = char:FindFirstChild(pair[1]), char:FindFirstChild(pair[2])
+					local drawn = false
+					if ESP.skeleton and a and b then
+						local pa = w2v(cam, a.Position)
+						local pb = w2v(cam, b.Position)
+						if pa.Z > 0 and pb.Z > 0 then
+							line.From = Vector2.new(pa.X, pa.Y)
+							line.To = Vector2.new(pb.X, pb.Y)
+							line.Color = ESP.skelColor
+							line.Visible = true
+							drawn = true
+						end
+					end
+					if not drawn then line.Visible = false end
+				end
+				for i = #bones + 1, #o.skel do o.skel[i].Visible = false end
+			end
+		end
+	end
+end
+-- ========================== END ESP ==========================
+
+-- ============================ AIMBOT ============================
+local Aim = {
+	enabled = false, teamCheck = false, showFov = false,
+	fov = 120, smooth = 30, part = "Head", method = "Camera",
+	fovColor = C.hi, key = nil,
+}
+local aimTarget, fovCircle = nil, nil
+local mouseAccX, mouseAccY = 0, 0
+
+local function keyDown(k)
+	if k == nil then return true end -- no key bound = always on
+	if typeof(k) == "EnumItem" then
+		if k.EnumType == Enum.KeyCode then return UIS:IsKeyDown(k) end
+		return UIS:IsMouseButtonPressed(k)
+	end
+	return false
+end
+
+local function pickPart(char, mode, cursor, cam)
+	if mode == "Head" then
+		return char:FindFirstChild("Head")
+	elseif mode == "Torso" then
+		return char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+	elseif mode == "Root" then
+		return char:FindFirstChild("HumanoidRootPart")
+	end
+	-- "Closest": body part nearest to the cursor
+	local best, bestD = nil, math.huge
+	for _, inst in ipairs(char:GetChildren()) do
+		if inst:IsA("BasePart") and inst.Name ~= "HumanoidRootPart" then
+			local v = w2v(cam, inst.Position)
+			if v.Z > 0 then
+				local d = (Vector2.new(v.X, v.Y) - cursor).Magnitude
+				if d < bestD then best, bestD = inst, d end
+			end
+		end
+	end
+	return best
+end
+
+-- returns part, distance-to-cursor, screen position (nil if not a valid target)
+local function evaluate(pl, cam, cursor)
+	local char = pl.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then return nil end
+	if Aim.teamCheck and pl.Team ~= nil and pl.Team == LP.Team then return nil end
+	local part = pickPart(char, Aim.part, cursor, cam) or char:FindFirstChild("HumanoidRootPart")
+	if not part then return nil end
+	local v = w2v(cam, part.Position)
+	if v.Z <= 0 then return nil end
+	local sp = Vector2.new(v.X, v.Y)
+	local d = (sp - cursor).Magnitude
+	if d > Aim.fov then return nil end
+	return part, d, sp
+end
+
+aimStep = function(cam, dt)
+	local cursor = UIS:GetMouseLocation()
+
+	-- FOV circle
+	if not fovCircle then
+		fovCircle = newDraw("Circle", { Thickness = 1, NumSides = 64, Filled = false, Transparency = 1, ZIndex = 1 })
+	end
+	local showCircle = Aim.enabled and Aim.showFov
+	fovCircle.Visible = showCircle
+	if showCircle then
+		fovCircle.Position = cursor
+		fovCircle.Radius = Aim.fov
+		fovCircle.Color = Aim.fovColor
+	end
+
+	-- should we be aiming right now?
+	local active = Aim.enabled and not Win.open and not Freecam.active and not UIS:GetFocusedTextBox()
+	if active then active = keyDown(Aim.key and Aim.key.get()) end
+	if not active then
+		aimTarget = nil
+		mouseAccX, mouseAccY = 0, 0
+		return
+	end
+
+	-- keep the current target while it stays valid, otherwise pick the one closest to the cursor
+	local part, sp
+	if aimTarget and aimTarget.Parent then
+		part, _, sp = evaluate(aimTarget, cam, cursor)
+		if not part then aimTarget = nil end
+	else
+		aimTarget = nil
+	end
+	if not aimTarget then
+		local bestD = math.huge
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= LP then
+				local p2, d, s2 = evaluate(pl, cam, cursor)
+				if p2 and d < bestD then
+					bestD, aimTarget, part, sp = d, pl, p2, s2
+				end
+			end
+		end
+	end
+	if not aimTarget or not part then return end
+
+	-- smoothness: 0 = instant, higher = slower (frame-rate independent)
+	local factor = clamp(1 - Aim.smooth / 100, 0.02, 1)
+	local alpha = 1 - (1 - factor) ^ (math.min(dt, 0.1) * 60)
+
+	if Aim.method == "Mouse" and mousemoverel then
+		mouseAccX = mouseAccX + (sp.X - cursor.X) * alpha
+		mouseAccY = mouseAccY + (sp.Y - cursor.Y) * alpha
+		local ix = mouseAccX >= 0 and math.floor(mouseAccX) or math.ceil(mouseAccX)
+		local iy = mouseAccY >= 0 and math.floor(mouseAccY) or math.ceil(mouseAccY)
+		mouseAccX, mouseAccY = mouseAccX - ix, mouseAccY - iy
+		if ix ~= 0 or iy ~= 0 then pcall(mousemoverel, ix, iy) end
+	else
+		local cf = cam.CFrame
+		cam.CFrame = cf:Lerp(CFrame.lookAt(cf.Position, part.Position), alpha)
+	end
+end
+
+local function aimCleanup()
+	if fovCircle then
+		local c = fovCircle
+		fovCircle = nil
+		pcall(function() if c.Remove then c:Remove() elseif c.Destroy then c:Destroy() end end)
+	end
+end
+-- ========================== END AIMBOT ==========================
+
+-- ============================ THEMES ============================
+local Themes = {}
+do
+	local normal = {}
+	for k, v in pairs(C) do normal[k] = v end
+	Themes["Normal"] = normal
+	Themes["DRVN"] = {
+		win = Color3.fromRGB(10, 10, 14), header = Color3.fromRGB(17, 16, 24), line = Color3.fromRGB(34, 30, 50),
+		secBorder = Color3.fromRGB(31, 27, 46), elem = Color3.fromRGB(20, 18, 30), elemHover = Color3.fromRGB(33, 29, 52),
+		elemDark = Color3.fromRGB(14, 13, 22), border = Color3.fromRGB(46, 40, 68), borderHover = Color3.fromRGB(112, 94, 172),
+		accent = Color3.fromRGB(140, 82, 255), accentHi = Color3.fromRGB(172, 124, 255),
+		text = Color3.fromRGB(228, 224, 242), hi = Color3.fromRGB(255, 255, 255), dim = Color3.fromRGB(140, 132, 168),
+	}
+	-- palette taken from the Marin Kitagawa reference: blush pink, warm blonde-rose darks, soft whites
+	Themes["Anime Theme"] = {
+		win = Color3.fromRGB(33, 24, 36), header = Color3.fromRGB(46, 33, 50), line = Color3.fromRGB(74, 54, 78),
+		secBorder = Color3.fromRGB(66, 48, 70), elem = Color3.fromRGB(50, 37, 54), elemHover = Color3.fromRGB(72, 52, 78),
+		elemDark = Color3.fromRGB(40, 29, 44), border = Color3.fromRGB(92, 66, 96), borderHover = Color3.fromRGB(170, 118, 160),
+		accent = Color3.fromRGB(255, 122, 172), accentHi = Color3.fromRGB(255, 168, 205),
+		text = Color3.fromRGB(255, 238, 244), hi = Color3.fromRGB(255, 255, 255), dim = Color3.fromRGB(196, 164, 190),
+	}
+end
+
+-- ===================== ANIME THEME BACKGROUND =====================
+-- The picture is NOT bundled. Use your own image (PNG or JPG), either:
+--   1) save it in your executor's workspace folder as  drvn_anime_bg.png  (or change the name below), or
+--   2) put a direct image link in ANIME_BG_URL
+local ANIME_BG_FILE = "drvn_anime_bg.png"
+local ANIME_BG_URL  = ""
+local ANIME_BG_ALPHA = 0.85 -- 1 = fully visible, lower = more see-through
+
+local AnimeUI = { active = false, loaded = false, loading = false, failed = false, w = 700, h = 1000 }
+local okAnimeImg, animeImg = pcall(newPrim, "Image", { x = 0, y = 0, w = 10, h = 10, abs = true, screen = true, zbase = 0, z = 0, a = 0 })
+if not okAnimeImg then animeImg = nil end
+
+-- reads width/height out of a PNG or JPG file so the picture keeps its proportions
+local function imageSize(b)
+	if #b < 24 then return nil end
+	local function u16(p) return b:byte(p) * 256 + b:byte(p + 1) end
+	local function u32(p) return ((b:byte(p) * 256 + b:byte(p + 1)) * 256 + b:byte(p + 2)) * 256 + b:byte(p + 3) end
+	if b:sub(2, 4) == "PNG" then return u32(17), u32(21) end
+	if b:byte(1) == 0xFF and b:byte(2) == 0xD8 then
+		local pos = 3
+		while pos < #b - 9 do
+			if b:byte(pos) ~= 0xFF then
+				pos = pos + 1
+			else
+				local m = b:byte(pos + 1)
+				if m == 0xFF then
+					pos = pos + 1
+				elseif m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7) then
+					pos = pos + 2
+				elseif m >= 0xC0 and m <= 0xCF and m ~= 0xC4 and m ~= 0xC8 and m ~= 0xCC then
+					return u16(pos + 7), u16(pos + 5)
+				else
+					pos = pos + 2 + u16(pos + 2)
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function loadAnimeImage()
+	if AnimeUI.loading or AnimeUI.loaded or not animeImg then
+		if not animeImg then AnimeUI.failed = true end
+		return
+	end
+	AnimeUI.loading, AnimeUI.failed = true, false
+	task.spawn(function()
+		local bytes = nil
+		if readfile and isfile then
+			local ok, res = pcall(function()
+				if isfile(ANIME_BG_FILE) then return readfile(ANIME_BG_FILE) end
+			end)
+			if ok and type(res) == "string" and #res > 0 then bytes = res end
+		end
+		if not bytes and ANIME_BG_URL ~= "" then
+			local ok, res = pcall(function() return game:HttpGet(ANIME_BG_URL) end)
+			if ok and type(res) == "string" and #res > 0 then bytes = res end
+		end
+		if bytes then
+			local w, h = imageSize(bytes)
+			if w and h and w > 0 and h > 0 then AnimeUI.w, AnimeUI.h = w, h end
+			local ok = pcall(function() animeImg.d.Data = bytes end)
+			if ok then AnimeUI.loaded = true else AnimeUI.failed = true end
+		else
+			AnimeUI.failed = true
+		end
+		AnimeUI.loading = false
+	end)
+end
+
+-- keeps the picture in the bottom-right corner, behind the tabs
+elements[#elements + 1] = { update = function(dt)
+	if not animeImg then return end
+	local cam = Workspace.CurrentCamera
+	local vsz = (cam and cam.ViewportSize) or vs
+	local show = AnimeUI.active and AnimeUI.loaded
+	animeImg.a = show and (ANIME_BG_ALPHA * Win.alpha) or 0
+	if show then
+		local h = vsz.Y * 0.92
+		local w = h * (AnimeUI.w / AnimeUI.h)
+		if w > vsz.X * 0.6 then
+			w = vsz.X * 0.6
+			h = w * (AnimeUI.h / AnimeUI.w)
+		end
+		animeImg.x, animeImg.y, animeImg.w, animeImg.h = vsz.X - w, vsz.Y - h, w, h
+	end
+end }
+
+local function applyTheme(name)
+	local th = Themes[name]
+	if not th then return end
+	for k, v in pairs(th) do C[k] = v end
+	for _, p in ipairs(prims) do
+		if p.ck then p.color = C[p.ck] end
+	end
+	AnimeUI.active = (name == "Anime Theme")
+	for _, P in ipairs(Panels) do P.bg.a = AnimeUI.active and 0.9 or 1 end
+	if AnimeUI.active then loadAnimeImage() end
+end
+
+-- ============================ STREAM PROOF ============================
+-- asks the executor to hide its Drawing overlay from recordings, if it exposes such a function
+local function setStreamproof(v)
+	local genv = (getgenv and getgenv()) or _G
+	for _, n in ipairs({ "setstreamproof", "set_streamproof", "setstreamproofmode", "setstreamermode", "set_streamer_mode" }) do
+		local f = genv[n]
+		if type(f) == "function" then
+			local ok = pcall(f, v)
+			if ok then return true end
+		end
+	end
+	return false
+end
+
+-- ============================ TARGET HUD ============================
+local THud = { enabled = false }
+local TargetHud = Group(math.floor((vs.X - 236 * S) / 2), math.floor(vs.Y * 0.68), 236, 72)
+do
+	local g = TargetHud
+	local HttpService = game:GetService("HttpService")
+	local avatarBytes, avatarLoading, avatarRetry = {}, {}, {}
+
+	local function requestAvatar(uid)
+		if avatarBytes[uid] or avatarLoading[uid] then return end
+		if avatarRetry[uid] and os.clock() < avatarRetry[uid] then return end
+		avatarLoading[uid] = true
+		task.spawn(function()
+			local ok, bytes = pcall(function()
+				local meta = game:HttpGet("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. uid .. "&size=150x150&format=Png&isCircular=false")
+				local data = HttpService:JSONDecode(meta)
+				local url = data and data.data and data.data[1] and data.data[1].imageUrl
+				if not url then error("no url") end
+				return game:HttpGet(url)
+			end)
+			if ok and type(bytes) == "string" and #bytes > 0 then
+				avatarBytes[uid] = bytes
+			else
+				avatarRetry[uid] = os.clock() + 10
+			end
+			avatarLoading[uid] = nil
+		end)
+	end
+
+	local function cut(str, n)
+		if #str > n then return string.sub(str, 1, n - 1) .. ".." end
+		return str
+	end
+
+	gprim(g, "Square", { x = 0, y = 0, w = 236, h = 72, color = C.win, a = 0.94, z = 30 })
+	gprim(g, "Square", { x = 0, y = 0, w = 236, h = 72, filled = false, color = C.border, z = 31 })
+	gprim(g, "Square", { x = 0, y = 0, w = 236, h = 2, color = C.accent, z = 32 })
+	gprim(g, "Square", { x = 10, y = 10, w = 52, h = 52, color = C.elem, z = 32 })
+	local letter = gprim(g, "Text", { x = 36, y = 25, text = "?", size = 22, center = true, color = C.dim, z = 33 })
+	local okImg, avImg = pcall(newPrim, "Image", { x = 10, y = 10, w = 52, h = 52, group = g, z = 33, a = 0 })
+	if not okImg then avImg = nil end
+	gprim(g, "Square", { x = 10, y = 10, w = 52, h = 52, filled = false, color = C.border, z = 34 })
+	local nameT = gprim(g, "Text", { x = 74, y = 8, text = "NO TARGET", size = 14, color = C.hi, z = 33 })
+	local distL = gprim(g, "Text", { x = 74, y = 28, text = "Distance:", size = 12, color = C.dim, z = 33 })
+	local distV = gprim(g, "Text", { x = 130, y = 28, text = "-", size = 12, color = C.hi, z = 33 })
+	gprim(g, "Square", { x = 74, y = 49, w = 120, h = 8, color = C.elem, z = 33 })
+	local hpFill = gprim(g, "Square", { x = 74, y = 49, w = 0, h = 8, color = Color3.fromRGB(60, 255, 90), z = 34 })
+	gprim(g, "Square", { x = 74, y = 49, w = 120, h = 8, filled = false, color = C.border, z = 35 })
+	local hpText = gprim(g, "Text", { x = 200, y = 46, text = "-", size = 12, color = C.hi, z = 33 })
+
+	local shownUid = nil
+	local HP_L, HP_H = Color3.fromRGB(255, 60, 60), Color3.fromRGB(60, 255, 90)
+
+	elements[#elements + 1] = { update = function(dt)
+		local tgt = aimTarget
+		local char = tgt and tgt.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local troot = char and char:FindFirstChild("HumanoidRootPart")
+		local has = tgt ~= nil and hum ~= nil and troot ~= nil
+
+		-- visible while the aimbot has a target (and while the menu is open so it can be moved)
+		g.alpha = damp(g.alpha, (THud.enabled and (has or Win.open)) and 1 or 0, 12, dt)
+		if g.alpha < 0.01 then return end
+
+		local showImg = false
+		if has then
+			local uid = tgt.UserId
+			nameT.text = cut(tgt.Name, 20)
+			local myRoot = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+			local d = myRoot and (troot.Position - myRoot.Position).Magnitude or 0
+			if ESP.distUnit == "Meters" then
+				distV.text = tostring(math.floor(d * STUD_TO_METER + 0.5)) .. " m"
+			else
+				distV.text = tostring(math.floor(d + 0.5)) .. " studs"
+			end
+			local frac = clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+			hpFill.w = math.floor(120 * frac)
+			hpFill.color = HP_L:Lerp(HP_H, frac)
+			hpText.text = tostring(math.floor(frac * 100 + 0.5)) .. "%"
+			letter.text = string.upper(string.sub(tgt.Name, 1, 1))
+			requestAvatar(uid)
+			if avImg and avatarBytes[uid] then
+				if shownUid ~= uid then
+					pcall(function() avImg.d.Data = avatarBytes[uid] end)
+					shownUid = uid
+				end
+				showImg = true
+			end
+		elseif Win.open then
+			nameT.text = "NO TARGET"
+			distV.text = "-"
+			hpFill.w = 0
+			hpText.text = "-"
+			letter.text = "?"
+			shownUid = nil
+		end
+		distV.x = 74 + textWidth(distL) + 5
+		if avImg then avImg.a = showImg and 1 or 0 end
+		letter.a = showImg and 0 or 1
+	end }
+end
+
+-- ============================ TAB CONTENT ============================
+-- AIMBOT
+do
+	local ti = 1
+	local startIdx = #elements + 1
+	Panels[ti].h = 380
+
+	Section(ti, 12, 44, 226, 194, "AIMBOT")
+	Toggle(ti, 23, 60, "ENABLED", { callback = function(v) Aim.enabled = v end })
+	Aim.key = Keybind(ti, 22, 86, 206, "AIM KEY (HOLD)", Enum.UserInputType.MouseButton2)
+	Toggle(ti, 23, 110, "TEAM CHECK", { callback = function(v) Aim.teamCheck = v end })
+	local fovA = { kLeft = 224, hot = false }
+	ColorPicker(ti, 134, fovA, Aim.fovColor, function(c) Aim.fovColor = c end)
+	Toggle(ti, 23, 134, "SHOW FOV", { callback = function(v) Aim.showFov = v end, anchor = fovA })
+	Slider(ti, 22, 158, 206, "FOV", 10, 600, 120, function(v) Aim.fov = v end)
+	Slider(ti, 22, 183, 206, "SMOOTHNESS", 0, 95, 30, function(v) Aim.smooth = v end)
+	Toggle(ti, 23, 208, "TARGET HUD", { callback = function(v) THud.enabled = v end })
+
+	Section(ti, 12, 256, 226, 114, "TARGET")
+	Dropdown(ti, 22, 272, 206, "BODY PART", { "Head", "Torso", "Root", "Closest" }, 1, function(v) Aim.part = v end)
+	Dropdown(ti, 22, 322, 206, "METHOD", { "Camera", "Mouse" }, 1, function(v) Aim.method = v end)
+
+	for k = startIdx, #elements do elements[k].ti = ti end
+end
+
+-- VISUALS
+do
+	local ti = 2
+	local startIdx = #elements + 1
+	Panels[ti].h = 356
+
+	local order = { "enabled", "box", "name", "dist", "health", "tracers", "skeleton", "chams", "settings" }
+	local PH = { box = 60, dist = 42, health = 60, chams = 66 }
+	for r in pairs(PH) do
+		Expand[r] = { open = false, t = 0 }
+		Vis[r .. "_p"] = 0
+	end
+
+	local espSec = Section(ti, 12, 44, 226, 209, "ESP")
+	elements[#elements + 1] = { update = function(dt)
+		local acc = 0
+		for _, r in ipairs(order) do
+			Shift[r] = acc
+			Shift[r .. "_p"] = acc
+			local ex = Expand[r]
+			if ex then
+				ex.t = damp(ex.t, ex.open and 1 or 0, 14, dt)
+				Vis[r .. "_p"] = ex.t
+				acc = acc + PH[r] * ex.t
+			end
+		end
+		espSec.h = 209 + acc
+		Panels[ti].h = 356 + acc
+	end }
+
+	Toggle(ti, 23, 60, "ENABLED", { callback = function(v) ESP.enabled = v end, row = "enabled" })
+
+	-- BOX (arrow -> box type)
+	local boxA = { kLeft = 224, hot = false }
+	ColorPicker(ti, 84, boxA, ESP.boxColor, function(c) ESP.boxColor = c end, "box")
+	local boxArrow = Arrow(ti, 193, 84, "box", function() return ESP.box end)
+	Toggle(ti, 23, 84, "BOX", { callback = function(v) ESP.box = v end, anchor = boxA, arrow = boxArrow, row = "box" })
+	OptionList(ti, 32, 104, 196, "box_p", { "2D Box", "3D Box", "Corner Box" }, 1, function(v) ESP.boxType = v end)
+
+	Toggle(ti, 23, 108, "NAME", { callback = function(v) ESP.name = v end, row = "name" })
+
+	-- DISTANCE (arrow -> unit)
+	local distArrow = Arrow(ti, 193, 132, "dist", function() return ESP.dist end)
+	Toggle(ti, 23, 132, "DISTANCE", { callback = function(v) ESP.dist = v end, arrow = distArrow, row = "dist" })
+	OptionList(ti, 32, 152, 196, "dist_p", { "Meters", "Studs" }, 1, function(v) ESP.distUnit = v end)
+
+	-- HEALTH BAR (arrow -> style)
+	local hpArrow = Arrow(ti, 193, 156, "health", function() return ESP.health end)
+	Toggle(ti, 23, 156, "HEALTH BAR", { callback = function(v) ESP.health = v end, arrow = hpArrow, row = "health" })
+	OptionList(ti, 32, 176, 196, "health_p", { "Health Bar", "Text", "Both" }, 1, function(v) ESP.healthStyle = v end)
+
+	local trA = { kLeft = 224, hot = false }
+	ColorPicker(ti, 180, trA, ESP.tracerColor, function(c) ESP.tracerColor = c end, "tracers")
+	Toggle(ti, 23, 180, "TRACERS", { callback = function(v) ESP.tracers = v end, anchor = trA, row = "tracers" })
+
+	local skA = { kLeft = 224, hot = false }
+	ColorPicker(ti, 204, skA, ESP.skelColor, function(c) ESP.skelColor = c end, "skeleton")
+	Toggle(ti, 23, 204, "SKELETON", { callback = function(v) ESP.skeleton = v end, anchor = skA, row = "skeleton" })
+
+	-- CHAMS (arrow -> style + gradient)
+	local chA = { kLeft = 224, hot = false }
+	ColorPicker(ti, 228, chA, ESP.chamColor, function(c) ESP.chamColor = c end, "chams")
+	local chArrow = Arrow(ti, 193, 228, "chams", function() return ESP.chams end)
+	Toggle(ti, 23, 228, "CHAMS", { callback = function(v) ESP.chams = v end, anchor = chA, arrow = chArrow, row = "chams" })
+	OptionList(ti, 32, 248, 196, "chams_p", { "Highlight", "Boxes" }, 1, function(v) Chams.style = v end)
+	local gdA = { kLeft = 233, hot = false }
+	ColorPicker(ti, 294, gdA, ESP.chamColor2, function(c) ESP.chamColor2 = c end, "chams_p")
+	Toggle(ti, 32, 294, "GRADIENT", { callback = function(v) ESP.gradient = v end, anchor = gdA, row = "chams_p" })
+
+	Section(ti, 12, 271, 226, 75, "SETTINGS", "settings")
+	Slider(ti, 22, 287, 206, "MAX DISTANCE", 100, 5000, 1000, function(v) ESP.maxDist = v end, "settings")
+	Toggle(ti, 23, 319, "TEAM CHECK", { callback = function(v) ESP.teamCheck = v end, row = "settings" })
+
+	for k = startIdx, #elements do elements[k].ti = ti end
+end
+
+-- MISC
+do
+	local ti = 3
+	local startIdx = #elements + 1
+	Panels[ti].h = 386
+
+	local order = { "kbl", "wm", "script" }
+	local PH = { wm = 72 }
+	Expand.wm = { open = false, t = 0 }
+	Vis["wm_p"] = 0
+
+	Section(ti, 12, 44, 226, 76, "CAMERA")
+	local fcAnchor = { kLeft = 190, hot = false }
+	ColorPicker(ti, 60, fcAnchor, C.accent, function(c) Freecam.color = c end)
+	Toggle(ti, 23, 60, "FREECAM", { keybind = true, callback = setFreecam, anchor = fcAnchor })
+	Toggle(ti, 23, 84, "STRETCH SCREEN", { callback = setStretch })
+	newPrim("Text", { x = 44, y = 98, text = "(MIGHT BREAK ESP)", size = 9, color = Color3.fromRGB(205, 110, 110), tab = ti, z = 5 })
+
+	Section(ti, 12, 138, 226, 95, "APPEARANCE")
+	Dropdown(ti, 22, 154, 206, "THEME", { "Normal", "DRVN", "Anime Theme" }, 1, function(v) applyTheme(v) end)
+	local animeNote = newPrim("Text", { x = 22, y = 192, text = "put drvn_anime_bg.png in your workspace folder", size = 9,
+		color = Color3.fromRGB(205, 110, 110), a = 0, tab = ti, z = 5 })
+	elements[#elements + 1] = { update = function()
+		animeNote.a = (AnimeUI.active and AnimeUI.failed and not AnimeUI.loading) and 1 or 0
+	end }
+	local spNote = newPrim("Text", { x = 44, y = 216, text = "(not supported by this executor)", size = 9,
+		color = Color3.fromRGB(205, 110, 110), a = 0, tab = ti, z = 5 })
+	Toggle(ti, 23, 202, "STREAM PROOF", { callback = function(v)
+		local ok = setStreamproof(v)
+		spNote.a = (v and not ok) and 1 or 0
+	end })
+
+	local hudSec = Section(ti, 12, 251, 226, 65, "HUD")
+	Section(ti, 12, 334, 226, 42, "SCRIPT", "script")
+	elements[#elements + 1] = { update = function(dt)
+		local acc = 0
+		for _, r in ipairs(order) do
+			Shift[r] = acc
+			Shift[r .. "_p"] = acc
+			local ex = Expand[r]
+			if ex then
+				ex.t = damp(ex.t, ex.open and 1 or 0, 14, dt)
+				Vis[r .. "_p"] = ex.t
+				acc = acc + PH[r] * ex.t
+			end
+		end
+		hudSec.h = 65 + acc
+		Panels[ti].h = 386 + acc
+	end }
+
+	Toggle(ti, 23, 267, "KEYBIND LIST", { callback = function(v) KeybindList.enabled = v end, row = "kbl" })
+
+	-- WATERMARK (arrow -> what to show)
+	local wmArrow = Arrow(ti, 193, 291, "wm", function() return WM.enabled end)
+	Toggle(ti, 23, 291, "WATERMARK", { callback = function(v) WM.enabled = v end, arrow = wmArrow, row = "wm" })
+	Toggle(ti, 32, 315, "FPS", { default = true, callback = function(v) WM.fps = v end, row = "wm_p" })
+	Toggle(ti, 32, 339, "NAME", { default = true, callback = function(v) WM.name = v end, row = "wm_p" })
+	Toggle(ti, 32, 363, "GAME NAME", { callback = function(v) WM.game = v end, row = "wm_p" })
+
+	Button(ti, 22, 350, 206, 20, "UNLOAD SCRIPT", function() unloadRequested = true end, "script")
+
+	for k = startIdx, #elements do elements[k].ti = ti end
+end
+
+conns[#conns + 1] = UIS.InputBegan:Connect(function(input, gp)
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Keyboard then
+		if M.listener then
+			M.listener.set(input.KeyCode)
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.Backspace then
+			for _, c in ipairs(clearables) do
+				if c.hoverKey then c.clear() end
+			end
+		end
+		if input.KeyCode == TOGGLE_KEY and not closing then
+			if not Loader.active then Win.open = not Win.open end
+		elseif not gp and not closing then
+			for _, b in ipairs(binds) do
+				local k = b.getKey()
+				if k and k == input.KeyCode then b.flip() end
+			end
+		end
+	elseif (t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3)
+		and M.listener and M.listener.allowMouse then
+		M.listener.set(t)
+	elseif t == Enum.UserInputType.MouseButton1 then
+		M.down = true
+		M.pressed = true
+		M.pressedRaw = true
+	end
+end)
+
+conns[#conns + 1] = UIS.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		M.down = false
+	end
+end)
+
+local dragPanel, dragMoved, dragStart, dragDX, dragDY = nil, false, Vector2.new(0, 0), 0, 0
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
+	RawDT = dt
+	dt = math.min(dt, 0.05)
+	M.pos = UIS:GetMouseLocation()
+
+	local cam = Workspace.CurrentCamera
+	local vsz = (cam and cam.ViewportSize) or vs
+
+	if Loader.active then updateLoader(dt, vsz) end
+
+	Win.alpha = damp(Win.alpha, Win.open and 1 or 0, 14, dt)
+	if not Win.open and Win.alpha < 0.005 then Win.alpha = 0 end
+	live = Win.open and Win.alpha > 0.6
+	if not live then M.pressed = false end
+
+	overlay.w, overlay.h = vsz.X + 4, vsz.Y + 80
+	overlay.a = 0.55 * Win.alpha
+
+	-- clicking a tab: bring it to the front; header = drag (or click to open/close)
+	if live and M.pressed and not M.modal then
+		local top = topPanelAt(M.pos)
+		if top then
+			raisePanel(top)
+			local P = Panels[top]
+			if M.pos.Y <= P.y + HH * S then
+				dragPanel, dragMoved, dragStart = top, false, M.pos
+				dragDX, dragDY = M.pos.X - P.x, M.pos.Y - P.y
+				M.pressed = false
+			end
+		end
+	end
+	if dragPanel then
+		local P = Panels[dragPanel]
+		if M.down and live then
+			if not dragMoved and (M.pos - dragStart).Magnitude > 4 then dragMoved = true end
+			if dragMoved then
+				P.x, P.y = M.pos.X - dragDX, M.pos.Y - dragDY
+			end
+		else
+			if not dragMoved then P.open = not P.open end
+			dragPanel = nil
+		end
+	end
+
+	-- tabs: animate, keep fully on screen, header look
+	local overTop = live and not M.modal and topPanelAt(M.pos)
+	for i, P in ipairs(Panels) do
+		P.t = damp(P.t, P.open and 1 or 0, 14, dt)
+		tabAlpha[i] = P.t
+		local hd = HH + (P.h - HH) * P.t
+		P.bg.h, P.bd.h = hd, hd
+		P.sh1.h, P.sh2.h = hd + 2, hd + 4
+		P.x = clamp(P.x, 0, math.max(vsz.X - PW * S, 0))
+		P.y = clamp(P.y, 0, math.max(vsz.Y - hd * S, 0))
+
+		local hovHeader = overTop == i and M.pos.Y <= P.y + HH * S
+		P.hov = damp(P.hov, hovHeader and 1 or 0, 16, dt)
+		P.hd.color = C.header:Lerp(C.elemHover, P.hov)
+		P.title.color = C.dim:Lerp(C.hi, clamp(P.t + P.hov * 0.6, 0, 1))
+		P.ul.a = P.t
+
+		local s = 1 - 2 * P.t
+		local cx, cy = PW - 16, HH / 2
+		local ey, my = cy - 1.5 * s, cy + 1.5 * s
+		P.cl.x, P.cl.y, P.cl.x2, P.cl.y2 = cx - 4, ey, cx, my
+		P.cr.x, P.cr.y, P.cr.x2, P.cr.y2 = cx, my, cx + 4, ey
+		P.cl.color = C.dim:Lerp(C.hi, P.hov)
+		P.cr.color = P.cl.color
+	end
+
+	-- movable HUD boxes (keybind list, watermark)
+	for _, g in ipairs(groups) do
+		if g.dragging then
+			if M.down and live then
+				g.x = clamp(M.pos.X - g.dox, 0, math.max(vsz.X - g.w * S, 0))
+				g.y = clamp(M.pos.Y - g.doy, 0, math.max(vsz.Y - g.h * S, 0))
+			else
+				g.dragging = false
+			end
+		elseif live and M.pressed and not M.modal and not dragPanel and g.alpha > 0.5 and not topPanelAt(M.pos)
+			and M.pos.X >= g.x and M.pos.X <= g.x + g.w * S and M.pos.Y >= g.y and M.pos.Y <= g.y + g.h * S then
+			g.dragging = true
+			g.dox, g.doy = M.pos.X - g.x, M.pos.Y - g.y
+			M.pressed = false
+		end
+	end
+
+	for _, e in ipairs(elements) do
+		if e.ti then curTab = e.ti end
+		e.update(dt)
+	end
+
+	for _, p in ipairs(prims) do render(p) end
+
+	M.pressed = false
+	M.pressedRaw = false
+
+	if unloadRequested then
+		unloadRequested = false
+		env.__HubUI_Unload()
+	end
+end)
+
+env.__HubUI_Unload = function()
+	pcall(setFreecam, false)
+	pcall(setStretch, false)
+	pcall(freezeCharacter, false)
+	pcall(destroyChams)
+	pcall(espCleanup)
+	pcall(aimCleanup)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	for _, p in ipairs(prims) do
+		pcall(function()
+			if p.d.Remove then p.d:Remove() elseif p.d.Destroy then p.d:Destroy() end
+		end)
+	end
+	env.__HubUI_Unload = nil
+end
