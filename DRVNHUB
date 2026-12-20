@@ -118,12 +118,6 @@ local function newPrim(kind, o)
 		center = o.center, right = o.right, group = o.group, row = o.row,
 		abs = o.abs, screen = o.screen, zbase = o.zbase, z0 = o.z or 1,
 	}
-	for ck, cv in pairs(C) do
-		if cv == p.color then
-			p.ck = ck
-			break
-		end
-	end
 	if kind == "Square" then
 		d.Filled = o.filled ~= false
 		d.Thickness = o.th or 1
@@ -1150,6 +1144,10 @@ local function chamsAnyDestroy(c)
 	hlDestroy(c.hl)
 end
 
+local function chamsAnyActive(c)
+	return c.box.folder ~= nil or c.hl.whole ~= nil or c.hl.parts ~= nil
+end
+
 -- freecam chams use the same system (solid colour)
 local freecamChams = newChamsAny()
 
@@ -1179,10 +1177,10 @@ local function setFreecam(on)
 		freezeCharacter(true)
 		createChams()
 	else
-		UIS.MouseBehavior = Enum.MouseBehavior.Default
-		cam.CameraType = Freecam.savedType or Enum.CameraType.Custom
-		freezeCharacter(false)
-		destroyChams()
+		destroyChams() -- first, so nothing below can stop the chams from being removed
+		pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.Default end)
+		pcall(function() cam.CameraType = Freecam.savedType or Enum.CameraType.Custom end)
+		pcall(freezeCharacter, false)
 	end
 end
 
@@ -1245,7 +1243,11 @@ conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
 		cam.CFrame = cam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, Stretch.y, 0, 0, 0, 1)
 	end
 
-	if Freecam.chamsOn then updateChams() end
+	if Freecam.active and Freecam.chamsOn then
+		updateChams()
+	elseif chamsAnyActive(freecamChams) then
+		destroyChams() -- safety net: no body chams left once freecam is off
+	end
 	if espStep then espStep(cam) end
 end)
 
@@ -1911,129 +1913,6 @@ local function aimCleanup()
 end
 -- ========================== END AIMBOT ==========================
 
--- ============================ THEMES ============================
-local Themes = {}
-do
-	local normal = {}
-	for k, v in pairs(C) do normal[k] = v end
-	Themes["Normal"] = normal
-	Themes["DRVN"] = {
-		win = Color3.fromRGB(10, 10, 14), header = Color3.fromRGB(17, 16, 24), line = Color3.fromRGB(34, 30, 50),
-		secBorder = Color3.fromRGB(31, 27, 46), elem = Color3.fromRGB(20, 18, 30), elemHover = Color3.fromRGB(33, 29, 52),
-		elemDark = Color3.fromRGB(14, 13, 22), border = Color3.fromRGB(46, 40, 68), borderHover = Color3.fromRGB(112, 94, 172),
-		accent = Color3.fromRGB(140, 82, 255), accentHi = Color3.fromRGB(172, 124, 255),
-		text = Color3.fromRGB(228, 224, 242), hi = Color3.fromRGB(255, 255, 255), dim = Color3.fromRGB(140, 132, 168),
-	}
-	-- palette taken from the Marin Kitagawa reference: blush pink, warm blonde-rose darks, soft whites
-	Themes["Anime Theme"] = {
-		win = Color3.fromRGB(33, 24, 36), header = Color3.fromRGB(46, 33, 50), line = Color3.fromRGB(74, 54, 78),
-		secBorder = Color3.fromRGB(66, 48, 70), elem = Color3.fromRGB(50, 37, 54), elemHover = Color3.fromRGB(72, 52, 78),
-		elemDark = Color3.fromRGB(40, 29, 44), border = Color3.fromRGB(92, 66, 96), borderHover = Color3.fromRGB(170, 118, 160),
-		accent = Color3.fromRGB(255, 122, 172), accentHi = Color3.fromRGB(255, 168, 205),
-		text = Color3.fromRGB(255, 238, 244), hi = Color3.fromRGB(255, 255, 255), dim = Color3.fromRGB(196, 164, 190),
-	}
-end
-
--- ===================== ANIME THEME BACKGROUND =====================
--- The picture is NOT bundled. Use your own image (PNG or JPG), either:
---   1) save it in your executor's workspace folder as  drvn_anime_bg.png  (or change the name below), or
---   2) put a direct image link in ANIME_BG_URL
-local ANIME_BG_FILE = "drvn_anime_bg.png"
-local ANIME_BG_URL  = ""
-local ANIME_BG_ALPHA = 0.85 -- 1 = fully visible, lower = more see-through
-
-local AnimeUI = { active = false, loaded = false, loading = false, failed = false, w = 700, h = 1000 }
-local okAnimeImg, animeImg = pcall(newPrim, "Image", { x = 0, y = 0, w = 10, h = 10, abs = true, screen = true, zbase = 0, z = 0, a = 0 })
-if not okAnimeImg then animeImg = nil end
-
--- reads width/height out of a PNG or JPG file so the picture keeps its proportions
-local function imageSize(b)
-	if #b < 24 then return nil end
-	local function u16(p) return b:byte(p) * 256 + b:byte(p + 1) end
-	local function u32(p) return ((b:byte(p) * 256 + b:byte(p + 1)) * 256 + b:byte(p + 2)) * 256 + b:byte(p + 3) end
-	if b:sub(2, 4) == "PNG" then return u32(17), u32(21) end
-	if b:byte(1) == 0xFF and b:byte(2) == 0xD8 then
-		local pos = 3
-		while pos < #b - 9 do
-			if b:byte(pos) ~= 0xFF then
-				pos = pos + 1
-			else
-				local m = b:byte(pos + 1)
-				if m == 0xFF then
-					pos = pos + 1
-				elseif m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7) then
-					pos = pos + 2
-				elseif m >= 0xC0 and m <= 0xCF and m ~= 0xC4 and m ~= 0xC8 and m ~= 0xCC then
-					return u16(pos + 7), u16(pos + 5)
-				else
-					pos = pos + 2 + u16(pos + 2)
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function loadAnimeImage()
-	if AnimeUI.loading or AnimeUI.loaded or not animeImg then
-		if not animeImg then AnimeUI.failed = true end
-		return
-	end
-	AnimeUI.loading, AnimeUI.failed = true, false
-	task.spawn(function()
-		local bytes = nil
-		if readfile and isfile then
-			local ok, res = pcall(function()
-				if isfile(ANIME_BG_FILE) then return readfile(ANIME_BG_FILE) end
-			end)
-			if ok and type(res) == "string" and #res > 0 then bytes = res end
-		end
-		if not bytes and ANIME_BG_URL ~= "" then
-			local ok, res = pcall(function() return game:HttpGet(ANIME_BG_URL) end)
-			if ok and type(res) == "string" and #res > 0 then bytes = res end
-		end
-		if bytes then
-			local w, h = imageSize(bytes)
-			if w and h and w > 0 and h > 0 then AnimeUI.w, AnimeUI.h = w, h end
-			local ok = pcall(function() animeImg.d.Data = bytes end)
-			if ok then AnimeUI.loaded = true else AnimeUI.failed = true end
-		else
-			AnimeUI.failed = true
-		end
-		AnimeUI.loading = false
-	end)
-end
-
--- keeps the picture in the bottom-right corner, behind the tabs
-elements[#elements + 1] = { update = function(dt)
-	if not animeImg then return end
-	local cam = Workspace.CurrentCamera
-	local vsz = (cam and cam.ViewportSize) or vs
-	local show = AnimeUI.active and AnimeUI.loaded
-	animeImg.a = show and (ANIME_BG_ALPHA * Win.alpha) or 0
-	if show then
-		local h = vsz.Y * 0.92
-		local w = h * (AnimeUI.w / AnimeUI.h)
-		if w > vsz.X * 0.6 then
-			w = vsz.X * 0.6
-			h = w * (AnimeUI.h / AnimeUI.w)
-		end
-		animeImg.x, animeImg.y, animeImg.w, animeImg.h = vsz.X - w, vsz.Y - h, w, h
-	end
-end }
-
-local function applyTheme(name)
-	local th = Themes[name]
-	if not th then return end
-	for k, v in pairs(th) do C[k] = v end
-	for _, p in ipairs(prims) do
-		if p.ck then p.color = C[p.ck] end
-	end
-	AnimeUI.active = (name == "Anime Theme")
-	for _, P in ipairs(Panels) do P.bg.a = AnimeUI.active and 0.9 or 1 end
-	if AnimeUI.active then loadAnimeImage() end
-end
-
 -- ============================ STREAM PROOF ============================
 -- asks the executor to hide its Drawing overlay from recordings, if it exposes such a function
 local function setStreamproof(v)
@@ -2255,7 +2134,7 @@ end
 do
 	local ti = 3
 	local startIdx = #elements + 1
-	Panels[ti].h = 386
+	Panels[ti].h = 343
 
 	local order = { "kbl", "wm", "script" }
 	local PH = { wm = 72 }
@@ -2269,22 +2148,16 @@ do
 	Toggle(ti, 23, 84, "STRETCH SCREEN", { callback = setStretch })
 	newPrim("Text", { x = 44, y = 98, text = "(MIGHT BREAK ESP)", size = 9, color = Color3.fromRGB(205, 110, 110), tab = ti, z = 5 })
 
-	Section(ti, 12, 138, 226, 95, "APPEARANCE")
-	Dropdown(ti, 22, 154, 206, "THEME", { "Normal", "DRVN", "Anime Theme" }, 1, function(v) applyTheme(v) end)
-	local animeNote = newPrim("Text", { x = 22, y = 192, text = "put drvn_anime_bg.png in your workspace folder", size = 9,
+	Section(ti, 12, 138, 226, 52, "PRIVACY")
+	local spNote = newPrim("Text", { x = 44, y = 168, text = "(not supported by this executor)", size = 9,
 		color = Color3.fromRGB(205, 110, 110), a = 0, tab = ti, z = 5 })
-	elements[#elements + 1] = { update = function()
-		animeNote.a = (AnimeUI.active and AnimeUI.failed and not AnimeUI.loading) and 1 or 0
-	end }
-	local spNote = newPrim("Text", { x = 44, y = 216, text = "(not supported by this executor)", size = 9,
-		color = Color3.fromRGB(205, 110, 110), a = 0, tab = ti, z = 5 })
-	Toggle(ti, 23, 202, "STREAM PROOF", { callback = function(v)
+	Toggle(ti, 23, 154, "STREAM PROOF", { callback = function(v)
 		local ok = setStreamproof(v)
 		spNote.a = (v and not ok) and 1 or 0
 	end })
 
-	local hudSec = Section(ti, 12, 251, 226, 65, "HUD")
-	Section(ti, 12, 334, 226, 42, "SCRIPT", "script")
+	local hudSec = Section(ti, 12, 208, 226, 65, "HUD")
+	Section(ti, 12, 291, 226, 42, "SCRIPT", "script")
 	elements[#elements + 1] = { update = function(dt)
 		local acc = 0
 		for _, r in ipairs(order) do
@@ -2298,19 +2171,19 @@ do
 			end
 		end
 		hudSec.h = 65 + acc
-		Panels[ti].h = 386 + acc
+		Panels[ti].h = 343 + acc
 	end }
 
-	Toggle(ti, 23, 267, "KEYBIND LIST", { callback = function(v) KeybindList.enabled = v end, row = "kbl" })
+	Toggle(ti, 23, 224, "KEYBIND LIST", { callback = function(v) KeybindList.enabled = v end, row = "kbl" })
 
 	-- WATERMARK (arrow -> what to show)
-	local wmArrow = Arrow(ti, 193, 291, "wm", function() return WM.enabled end)
-	Toggle(ti, 23, 291, "WATERMARK", { callback = function(v) WM.enabled = v end, arrow = wmArrow, row = "wm" })
-	Toggle(ti, 32, 315, "FPS", { default = true, callback = function(v) WM.fps = v end, row = "wm_p" })
-	Toggle(ti, 32, 339, "NAME", { default = true, callback = function(v) WM.name = v end, row = "wm_p" })
-	Toggle(ti, 32, 363, "GAME NAME", { callback = function(v) WM.game = v end, row = "wm_p" })
+	local wmArrow = Arrow(ti, 193, 248, "wm", function() return WM.enabled end)
+	Toggle(ti, 23, 248, "WATERMARK", { callback = function(v) WM.enabled = v end, arrow = wmArrow, row = "wm" })
+	Toggle(ti, 32, 272, "FPS", { default = true, callback = function(v) WM.fps = v end, row = "wm_p" })
+	Toggle(ti, 32, 296, "NAME", { default = true, callback = function(v) WM.name = v end, row = "wm_p" })
+	Toggle(ti, 32, 320, "GAME NAME", { callback = function(v) WM.game = v end, row = "wm_p" })
 
-	Button(ti, 22, 350, 206, 20, "UNLOAD SCRIPT", function() unloadRequested = true end, "script")
+	Button(ti, 22, 307, 206, 20, "UNLOAD SCRIPT", function() unloadRequested = true end, "script")
 
 	for k = startIdx, #elements do elements[k].ti = ti end
 end
